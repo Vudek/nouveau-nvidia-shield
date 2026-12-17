@@ -27,6 +27,30 @@
 #include <asm/dma-iommu.h>
 #endif
 
+/* Keep the existing clock and regulator references across system sleep. */
+int
+nvkm_device_tegra_reset(struct nvkm_device_tegra *tdev)
+{
+	int ret;
+
+	ret = reset_control_assert(tdev->rst);
+	if (ret)
+		return ret;
+	udelay(10);
+
+	ret = tegra_pmc_powergate_remove_clamping(tdev->pmc, TEGRA_POWERGATE_3D);
+	if (ret)
+		return ret;
+	udelay(10);
+
+	ret = reset_control_deassert(tdev->rst);
+	if (ret)
+		return ret;
+	udelay(10);
+
+	return 0;
+}
+
 static int
 nvkm_device_tegra_power_up(struct nvkm_device_tegra *tdev)
 {
@@ -55,17 +79,9 @@ nvkm_device_tegra_power_up(struct nvkm_device_tegra *tdev)
 	udelay(10);
 
 	if (!tdev->pdev->dev.pm_domain) {
-		reset_control_assert(tdev->rst);
-		udelay(10);
-
-		ret = tegra_pmc_powergate_remove_clamping(tdev->pmc,
-							  TEGRA_POWERGATE_3D);
+		ret = nvkm_device_tegra_reset(tdev);
 		if (ret)
 			goto err_clamp;
-		udelay(10);
-
-		reset_control_deassert(tdev->rst);
-		udelay(10);
 	}
 
 	return 0;

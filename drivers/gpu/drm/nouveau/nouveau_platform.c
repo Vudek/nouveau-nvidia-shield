@@ -19,6 +19,9 @@
  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
  * DEALINGS IN THE SOFTWARE.
  */
+#include <linux/suspend.h>
+#include <soc/tegra/pmc.h>
+
 #include "nouveau_platform.h"
 
 #include <nvkm/subdev/clk/gk20a_devfreq.h>
@@ -43,13 +46,48 @@ static void nouveau_platform_remove(struct platform_device *pdev)
 }
 
 #ifdef CONFIG_PM_SLEEP
+static bool nouveau_platform_loses_context(struct device *dev)
+{
+	const struct nvkm_device_tegra_func *func = of_device_get_match_data(dev);
+
+	return func && func->loses_context_in_lp0 && !dev->pm_domain &&
+	       pm_suspend_target_state == PM_SUSPEND_MEM &&
+	       tegra_pmc_get_suspend_mode() == TEGRA_SUSPEND_LP0;
+}
+
 static int nouveau_platform_suspend(struct device *dev)
 {
-	return gk20a_devfreq_suspend(dev);
+	struct nouveau_drm *drm = dev_get_drvdata(dev);
+	int ret;
+
+	ret = gk20a_devfreq_suspend(dev);
+	if (ret || !nouveau_platform_loses_context(dev))
+		return ret;
+
+	ret = nouveau_do_suspend(drm, false);
+	if (ret)
+		gk20a_devfreq_resume(dev);
+
+	return ret;
 }
 
 static int nouveau_platform_resume(struct device *dev)
 {
+	struct nouveau_drm *drm = dev_get_drvdata(dev);
+	struct nvkm_device *device = drm->nvkm;
+	int ret;
+
+	if (nouveau_platform_loses_context(dev)) {
+		/* WB0 leaves GK20A in reset. No GPU MMIO is safe until release. */
+		ret = nvkm_device_tegra_reset(device->func->tegra(device));
+		if (ret)
+			return ret;
+
+		ret = nouveau_do_resume(drm, false);
+		if (ret)
+			return ret;
+	}
+
 	return gk20a_devfreq_resume(dev);
 }
 
@@ -60,6 +98,7 @@ static SIMPLE_DEV_PM_OPS(nouveau_pm_ops, nouveau_platform_suspend,
 #if IS_ENABLED(CONFIG_OF)
 static const struct nvkm_device_tegra_func gk20a_platform_data = {
 	.iommu_bit = 34,
+	.loses_context_in_lp0 = true,
 	.require_vdd = true,
 };
 

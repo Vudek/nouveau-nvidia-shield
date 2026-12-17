@@ -51,8 +51,11 @@ struct nvkm_device_tegra_func {
 	 * Whether the chip requires the VDD regulator
 	 */
 	bool require_vdd;
+	/* LP0 resets the GPU even while the driver holds VDD. */
+	bool loses_context_in_lp0;
 };
 
+int nvkm_device_tegra_reset(struct nvkm_device_tegra *);
 int nvkm_device_tegra_new(const struct nvkm_device_tegra_func *,
 			  struct platform_device *,
 			  const char *cfg, const char *dbg,
