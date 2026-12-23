@@ -497,6 +497,14 @@ nouveau_sched_job_list_empty(struct nouveau_sched *sched)
 	return empty;
 }
 
+/* Return the jiffies left, or 0 if jobs are still pending. */
+long
+nouveau_sched_wait_idle(struct nouveau_sched *sched, long timeout)
+{
+	return wait_event_timeout(sched->job.wq,
+				  nouveau_sched_job_list_empty(sched), timeout);
+}
+
 static void
 nouveau_sched_fini(struct nouveau_sched *sched)
 {

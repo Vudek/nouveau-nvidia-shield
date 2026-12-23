@@ -333,6 +333,7 @@ nouveau_drm_use_coherent_gpu_mapping(struct nouveau_drm *drm)
 	return !(mmu->type[drm->ttm.type_host[0]].type & NVIF_MEM_UNCACHED);
 }
 
+int nouveau_drm_wait_idle(struct nouveau_drm *, long timeout);
 int nouveau_do_suspend(struct nouveau_drm *, bool);
 int nouveau_do_resume(struct nouveau_drm *, bool);
 int nouveau_pmops_suspend(struct device *);

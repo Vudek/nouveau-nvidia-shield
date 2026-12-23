@@ -947,6 +947,60 @@ nouveau_drm_remove(struct pci_dev *pdev)
 	pci_disable_device(pdev);
 }
 
+static long
+nouveau_cli_wait_idle(struct nouveau_cli *cli, long timeout)
+{
+	struct nouveau_abi16_chan *chan;
+	struct nouveau_abi16 *abi16;
+
+	mutex_lock(&cli->mutex);
+	if (cli->sched)
+		timeout = nouveau_sched_wait_idle(cli->sched, timeout);
+
+	abi16 = cli->abi16;
+	if (abi16) {
+		list_for_each_entry(chan, &abi16->channels, head) {
+			if (timeout > 0 && chan->sched)
+				timeout = nouveau_sched_wait_idle(chan->sched, timeout);
+			if (timeout > 0)
+				timeout = nouveau_channel_wait_idle(chan->chan, timeout);
+		}
+	}
+	mutex_unlock(&cli->mutex);
+
+	return timeout;
+}
+
+/*
+ * Wait until no client needs the GPU. User space must be frozen. The schedulers
+ * have to keep running, as buffers may already hold the fences of queued jobs.
+ * Freed buffers and mappings are only released once those fences have signalled,
+ * so flush that work last.
+ */
+int
+nouveau_drm_wait_idle(struct nouveau_drm *drm, long timeout)
+{
+	struct nouveau_cli *cli;
+
+	mutex_lock(&drm->clients_lock);
+	list_for_each_entry(cli, &drm->clients, head) {
+		timeout = nouveau_cli_wait_idle(cli, timeout);
+		if (timeout <= 0) {
+			NV_PRINTK(warn, cli, "GPU work is not finished\n");
+			mutex_unlock(&drm->clients_lock);
+			return timeout ?: -EBUSY;
+		}
+	}
+
+	list_for_each_entry(cli, &drm->clients, head)
+		flush_work(&cli->work);
+	mutex_unlock(&drm->clients_lock);
+
+	flush_work(&drm->client.work);
+	flush_workqueue(drm->ttm.bdev.wq);
+	return 0;
+}
+
 int
 nouveau_do_suspend(struct nouveau_drm *drm, bool runtime)
 {
