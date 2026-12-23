@@ -261,6 +261,9 @@ static int gk20a_devfreq_target(struct device *dev, unsigned long *freq,
 	int nr_pstates = base->func->nr_pstates;
 	int i, ret;
 
+	if (drm_dev_is_unplugged(drm->dev))
+		return -ENODEV;
+
 	for (i = 0; i < nr_pstates - 1; i++)
 		if (pstates[i].base.domain[nv_clk_src_gpc] * GK20A_CLK_GPC_MDIV >= *freq)
 			break;
@@ -291,6 +294,9 @@ static int gk20a_devfreq_get_cur_freq(struct device *dev, unsigned long *freq)
 	struct nvkm_subdev *subdev = nvkm_device_subdev(drm->nvkm, NVKM_SUBDEV_CLK, 0);
 	struct nvkm_clk *base = nvkm_clk(subdev);
 
+	if (drm_dev_is_unplugged(drm->dev))
+		return -ENODEV;
+
 	*freq = nvkm_clk_read(base, nv_clk_src_gpc) * GK20A_CLK_GPC_MDIV;
 
 	return 0;
@@ -312,8 +318,11 @@ static int gk20a_devfreq_get_dev_status(struct device *dev,
 {
 	struct nouveau_drm *drm = dev_get_drvdata(dev);
 	struct gk20a_devfreq *gdevfreq = dev_to_gk20a_devfreq(dev);
+	int ret;
 
-	gk20a_devfreq_get_cur_freq(dev, &status->current_frequency);
+	ret = gk20a_devfreq_get_cur_freq(dev, &status->current_frequency);
+	if (ret)
+		return ret;
 
 	gk20a_devfreq_update_utilization(gdevfreq);
 

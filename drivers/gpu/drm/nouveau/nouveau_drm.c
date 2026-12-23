@@ -1283,13 +1283,16 @@ nouveau_drm_open(struct drm_device *dev, struct drm_file *fpriv)
 	struct nouveau_drm *drm = nouveau_drm(dev);
 	struct nouveau_cli *cli;
 	char name[32];
-	int ret;
+	int ret, idx;
+
+	if (!drm_dev_enter(dev, &idx))
+		return -ENODEV;
 
 	/* need to bring up power immediately if opening device */
 	ret = pm_runtime_get_sync(dev->dev);
 	if (ret < 0 && ret != -EACCES) {
 		pm_runtime_put_autosuspend(dev->dev);
-		return ret;
+		goto exit;
 	}
 
 	rcu_read_lock();
@@ -1318,6 +1321,8 @@ done:
 
 	pm_runtime_mark_last_busy(dev->dev);
 	pm_runtime_put_autosuspend(dev->dev);
+exit:
+	drm_dev_exit(idx);
 	return ret;
 }
 
@@ -1387,15 +1392,25 @@ nouveau_drm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct drm_file *filp = file->private_data;
 	struct drm_device *dev = filp->minor->dev;
+	unsigned int nr = _IOC_NR(cmd);
+	bool driver = nr >= DRM_COMMAND_BASE && nr < DRM_COMMAND_END;
 	long ret;
+	int idx = 0;
+
+	/*
+	 * Unplugging the device waits for the driver ioctls that already run.
+	 * The core ioctls can wait without a time limit, so leave them out.
+	 */
+	if (driver && !drm_dev_enter(dev, &idx))
+		return -ENODEV;
 
 	ret = pm_runtime_get_sync(dev->dev);
 	if (ret < 0 && ret != -EACCES) {
 		pm_runtime_put_autosuspend(dev->dev);
-		return ret;
+		goto exit;
 	}
 
-	switch (_IOC_NR(cmd) - DRM_COMMAND_BASE) {
+	switch (nr - DRM_COMMAND_BASE) {
 	case DRM_NOUVEAU_NVIF:
 		ret = nouveau_abi16_ioctl(filp, (void __user *)arg, _IOC_SIZE(cmd));
 		break;
@@ -1406,6 +1421,9 @@ nouveau_drm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 
 	pm_runtime_mark_last_busy(dev->dev);
 	pm_runtime_put_autosuspend(dev->dev);
+exit:
+	if (driver)
+		drm_dev_exit(idx);
 	return ret;
 }
 

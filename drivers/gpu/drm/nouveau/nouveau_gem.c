@@ -80,14 +80,23 @@ static vm_fault_t nouveau_ttm_fault(struct vm_fault *vmf)
 	struct ttm_buffer_object *bo = vma->vm_private_data;
 	pgprot_t prot;
 	vm_fault_t ret;
+	int idx;
 
 	ret = ttm_bo_vm_reserve(bo, vmf);
 	if (ret)
 		return ret;
 
-	ret = nouveau_ttm_fault_reserve_notify(bo);
-	if (ret)
+	prot = vm_get_page_prot(vma->vm_flags);
+	if (!drm_dev_enter(bo->base.dev, &idx)) {
+		ret = ttm_bo_vm_dummy_page(vmf, prot);
 		goto error_unlock;
+	}
+
+	ret = nouveau_ttm_fault_reserve_notify(bo);
+	if (ret) {
+		drm_dev_exit(idx);
+		goto error_unlock;
+	}
 
 	/*
 	 * ttm_bo_vm_fault_reserved() maps this page and up to the next ones.
@@ -112,6 +121,7 @@ static vm_fault_t nouveau_ttm_fault(struct vm_fault *vmf)
 	}
 	ret = ttm_bo_vm_fault_reserved(vmf, prot, TTM_BO_VM_NUM_PREFAULT);
 	nouveau_bo_add_io_reserve_lru(bo);
+	drm_dev_exit(idx);
 	if (ret == VM_FAULT_RETRY && !(vmf->flags & FAULT_FLAG_RETRY_NOWAIT))
 		return ret;
 
@@ -148,7 +158,11 @@ static int nouveau_ttm_vm_access(struct vm_area_struct *vma, unsigned long addr,
 				 void *buf, int len, int write)
 {
 	struct ttm_buffer_object *bo = vma->vm_private_data;
-	int ret;
+	int ret, idx;
+
+	/* A debugger does not need a page table entry to get here. */
+	if (!drm_dev_enter(bo->base.dev, &idx))
+		return -EIO;
 
 	/*
 	 * ttm_bo_vm_access() writes under a reservation of its own, which a
@@ -158,12 +172,15 @@ static int nouveau_ttm_vm_access(struct vm_area_struct *vma, unsigned long addr,
 	if (write) {
 		ret = ttm_bo_reserve(bo, true, false, NULL);
 		if (ret)
-			return ret;
+			goto exit;
 		nouveau_bo(bo)->sync_pending = true;
 		ttm_bo_unreserve(bo);
 	}
 
-	return ttm_bo_vm_access(vma, addr, buf, len, write);
+	ret = ttm_bo_vm_access(vma, addr, buf, len, write);
+exit:
+	drm_dev_exit(idx);
+	return ret;
 }
 
 static int
@@ -234,7 +251,11 @@ nouveau_gem_object_del(struct drm_gem_object *gem)
 	struct nouveau_bo *nvbo = nouveau_gem_object(gem);
 	struct nouveau_drm *drm = nouveau_bdev(nvbo->bo.bdev);
 	struct device *dev = drm->dev->dev;
-	int ret;
+	int ret, idx;
+
+	/* Unmapping needs the GPU, so leak the buffer like the client. */
+	if (!drm_dev_enter(drm->dev, &idx))
+		return;
 
 	/* TTM's release path warns about pins and may clear them before its
 	 * delayed deletion. Retire our pin first, without blocking GEM_CLOSE.
@@ -244,19 +265,21 @@ nouveau_gem_object_del(struct drm_gem_object *gem)
 	if (nvbo->user_pin) {
 		INIT_WORK(&nvbo->user_pin_work, nouveau_gem_user_pin_work);
 		queue_work(nvbo->bo.bdev->wq, &nvbo->user_pin_work);
-		return;
+		goto exit;
 	}
 
 	ret = pm_runtime_get_sync(dev);
 	if (WARN_ON(ret < 0 && ret != -EACCES)) {
 		pm_runtime_put_autosuspend(dev);
-		return;
+		goto exit;
 	}
 
 	ttm_bo_fini(&nvbo->bo);
 
 	pm_runtime_mark_last_busy(dev);
 	pm_runtime_put_autosuspend(dev);
+exit:
+	drm_dev_exit(idx);
 }
 
 int
@@ -269,7 +292,7 @@ nouveau_gem_object_open(struct drm_gem_object *gem, struct drm_file *file_priv)
 	struct nouveau_uvmm *uvmm = nouveau_cli_uvmm(cli);
 	struct nouveau_vmm *vmm = nouveau_cli_vmm(cli);
 	struct nouveau_vma *vma;
-	int ret;
+	int ret, idx;
 
 	if (vmm->vmm.object.oclass < NVIF_CLASS_VMM_NV50)
 		return 0;
@@ -278,16 +301,18 @@ nouveau_gem_object_open(struct drm_gem_object *gem, struct drm_file *file_priv)
 	    drm_gpuvm_resv(&uvmm->base) != nvbo->bo.base.resv)
 		return -EPERM;
 
+	if (!drm_dev_enter(drm->dev, &idx))
+		return -ENODEV;
 	/* VM_BIND always maps it volatile, so the other mappings have to be too */
 	if (uvmm) {
 		ret = nouveau_bo_l2_off(nvbo);
 		if (ret)
-			return ret;
+			goto exit;
 	}
 
 	ret = ttm_bo_reserve(&nvbo->bo, false, false, NULL);
 	if (ret)
-		return ret;
+		goto exit;
 
 	ret = pm_runtime_get_sync(dev);
 	if (ret < 0 && ret != -EACCES) {
@@ -304,6 +329,8 @@ nouveau_gem_object_open(struct drm_gem_object *gem, struct drm_file *file_priv)
 	pm_runtime_put_autosuspend(dev);
 out:
 	ttm_bo_unreserve(&nvbo->bo);
+exit:
+	drm_dev_exit(idx);
 	return ret;
 }
 
@@ -361,7 +388,7 @@ nouveau_gem_object_close(struct drm_gem_object *gem, struct drm_file *file_priv)
 	struct device *dev = drm->dev->dev;
 	struct nouveau_vmm *vmm = nouveau_cli_vmm(cli);
 	struct nouveau_vma *vma;
-	int ret;
+	int ret, idx;
 
 	if (vmm->vmm.object.oclass < NVIF_CLASS_VMM_NV50)
 		return;
@@ -369,9 +396,12 @@ nouveau_gem_object_close(struct drm_gem_object *gem, struct drm_file *file_priv)
 	if (nouveau_cli_uvmm(cli))
 		return;
 
+	if (!drm_dev_enter(drm->dev, &idx))
+		return;
+
 	ret = ttm_bo_reserve(&nvbo->bo, false, false, NULL);
 	if (ret)
-		return;
+		goto exit;
 
 	vma = nouveau_vma_find(nvbo, vmm);
 	if (vma) {
@@ -385,6 +415,8 @@ nouveau_gem_object_close(struct drm_gem_object *gem, struct drm_file *file_priv)
 		}
 	}
 	ttm_bo_unreserve(&nvbo->bo);
+exit:
+	drm_dev_exit(idx);
 }
 
 /*
