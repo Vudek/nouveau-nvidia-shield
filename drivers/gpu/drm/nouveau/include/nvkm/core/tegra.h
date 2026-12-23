@@ -12,10 +12,10 @@ struct nvkm_device_tegra {
 	void __iomem *regs;
 
 	struct reset_control *rst;
+	struct reset_control *rst_mc;
 	struct clk *clk;
 	struct clk *clk_ref;
 	struct clk *clk_pwr;
-	struct clk *clk_fuse;
 
 	struct regulator *vdd;
 
@@ -31,6 +31,15 @@ struct nvkm_device_tegra {
 		struct iommu_domain *domain;
 		unsigned long pgshift;
 	} iommu;
+
+	/* The client tree is suspended until the system resumes. */
+	bool suspended;
+	/* No client needs the GPU, so this sleep may remove its supply. */
+	bool idle;
+	/* The GPU has no supply or is isolated. Do not access its registers. */
+	bool off;
+	/* The regulator refused to turn off, so the driver still holds it. */
+	bool vdd_held;
 
 	int gpu_speedo;
 	int gpu_speedo_id;
@@ -56,6 +65,8 @@ struct nvkm_device_tegra_func {
 };
 
 int nvkm_device_tegra_reset(struct nvkm_device_tegra *);
+int nvkm_device_tegra_power_up(struct nvkm_device_tegra *);
+int nvkm_device_tegra_power_down(struct nvkm_device_tegra *);
 int nvkm_device_tegra_new(const struct nvkm_device_tegra_func *,
 			  struct platform_device *,
 			  const char *cfg, const char *dbg,

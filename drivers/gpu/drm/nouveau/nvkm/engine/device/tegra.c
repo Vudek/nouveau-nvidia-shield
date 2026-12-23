@@ -27,7 +27,7 @@
 #include <asm/dma-iommu.h>
 #endif
 
-/* Keep the existing clock and regulator references across system sleep. */
+/* The clocks and the supply stay on. */
 int
 nvkm_device_tegra_reset(struct nvkm_device_tegra *tdev)
 {
@@ -48,27 +48,67 @@ nvkm_device_tegra_reset(struct nvkm_device_tegra *tdev)
 		return ret;
 	udelay(10);
 
+	/* Flush the memory client once more after the reset. */
+	reset_control_assert(tdev->rst_mc);
+	udelay(10);
+
+	ret = reset_control_deassert(tdev->rst_mc);
+	if (ret)
+		return ret;
+	udelay(10);
+
 	return 0;
 }
 
+/* Stop memory requests and isolate the GPU while it still has its supply. */
 static int
-nvkm_device_tegra_power_up(struct nvkm_device_tegra *tdev)
+nvkm_device_tegra_isolate(struct nvkm_device_tegra *tdev)
 {
 	int ret;
 
-	ret = clk_prepare_enable(tdev->clk_fuse);
+	ret = reset_control_assert(tdev->rst_mc);
 	if (ret)
 		return ret;
+	udelay(10);
 
+	ret = tegra_pmc_powergate_apply_clamping(tdev->pmc, TEGRA_POWERGATE_3D);
+	if (ret)
+		return ret;
+	udelay(10);
+
+	ret = reset_control_assert(tdev->rst);
+	if (ret)
+		return ret;
+	udelay(10);
+
+	return 0;
+}
+
+static void
+nvkm_device_tegra_stop_clocks(struct nvkm_device_tegra *tdev)
+{
+	clk_disable_unprepare(tdev->clk_pwr);
+	clk_disable_unprepare(tdev->clk_ref);
+	clk_disable_unprepare(tdev->clk);
+	udelay(10);
+}
+
+/* Bring up the GPU once its supply is requested. */
+static int
+nvkm_device_tegra_start(struct nvkm_device_tegra *tdev)
+{
+	int ret;
+
+	/* Without the supply, the first register access can hang the CPU. */
 	if (tdev->vdd) {
-		ret = regulator_enable(tdev->vdd);
-		if (ret)
-			goto err_power;
+		ret = regulator_is_enabled(tdev->vdd);
+		if (ret <= 0)
+			return ret ?: -EIO;
 	}
 
 	ret = clk_prepare_enable(tdev->clk);
 	if (ret)
-		goto err_clk;
+		return ret;
 	ret = clk_prepare_enable(tdev->clk_ref);
 	if (ret)
 		goto err_clk_ref;
@@ -81,41 +121,70 @@ nvkm_device_tegra_power_up(struct nvkm_device_tegra *tdev)
 	if (!tdev->pdev->dev.pm_domain) {
 		ret = nvkm_device_tegra_reset(tdev);
 		if (ret)
-			goto err_clamp;
+			goto err_reset;
 	}
 
+	tdev->off = false;
 	return 0;
 
-err_clamp:
+err_reset:
+	nvkm_device_tegra_isolate(tdev);
 	clk_disable_unprepare(tdev->clk_pwr);
 err_clk_pwr:
 	clk_disable_unprepare(tdev->clk_ref);
 err_clk_ref:
 	clk_disable_unprepare(tdev->clk);
-err_clk:
-	if (tdev->vdd)
-		regulator_disable(tdev->vdd);
-err_power:
-	clk_disable_unprepare(tdev->clk_fuse);
 	return ret;
 }
 
-static int
-nvkm_device_tegra_power_down(struct nvkm_device_tegra *tdev)
+int
+nvkm_device_tegra_power_up(struct nvkm_device_tegra *tdev)
 {
-	int ret = 0;
+	int ret;
 
-	clk_disable_unprepare(tdev->clk_pwr);
-	clk_disable_unprepare(tdev->clk_ref);
-	clk_disable_unprepare(tdev->clk);
-	udelay(10);
+	/* The supply may be off despite the error. Only a full cycle is safe. */
+	if (tdev->vdd_held)
+		tdev->vdd_held = regulator_disable(tdev->vdd);
 
-	if (tdev->vdd)
-		ret = regulator_disable(tdev->vdd);
+	if (tdev->vdd && !tdev->vdd_held) {
+		ret = regulator_enable(tdev->vdd);
+		if (ret)
+			return ret;
+	}
 
-	clk_disable_unprepare(tdev->clk_fuse);
+	ret = nvkm_device_tegra_start(tdev);
+	if (ret && tdev->vdd)
+		tdev->vdd_held = regulator_disable(tdev->vdd);
 
 	return ret;
+}
+
+/* On failure the GPU runs again, or it is off and may keep its supply. */
+int
+nvkm_device_tegra_power_down(struct nvkm_device_tegra *tdev)
+{
+	int ret;
+
+	if (tdev->off)
+		return 0;
+
+	if (!tdev->pdev->dev.pm_domain) {
+		ret = nvkm_device_tegra_isolate(tdev);
+		if (ret && !nvkm_device_tegra_reset(tdev))
+			return ret;
+	}
+
+	nvkm_device_tegra_stop_clocks(tdev);
+	tdev->off = true;
+
+	if (tdev->vdd) {
+		ret = regulator_disable(tdev->vdd);
+		tdev->vdd_held = ret;
+		if (ret)
+			return ret;
+	}
+
+	return 0;
 }
 
 static void
@@ -271,6 +340,7 @@ nvkm_device_tegra_new(const struct nvkm_device_tegra_func *func,
 		      struct nvkm_device **pdevice)
 {
 	struct nvkm_device_tegra *tdev;
+	struct clk *clk_fuse;
 	unsigned long rate;
 	int ret;
 
@@ -295,6 +365,12 @@ nvkm_device_tegra_new(const struct nvkm_device_tegra_func *func,
 	tdev->rst = devm_reset_control_get(&pdev->dev, "gpu");
 	if (IS_ERR(tdev->rst)) {
 		ret = PTR_ERR(tdev->rst);
+		goto free;
+	}
+
+	tdev->rst_mc = devm_reset_control_get_optional_exclusive(&pdev->dev, "mc");
+	if (IS_ERR(tdev->rst_mc)) {
+		ret = PTR_ERR(tdev->rst_mc);
 		goto free;
 	}
 
@@ -328,9 +404,10 @@ nvkm_device_tegra_new(const struct nvkm_device_tegra_func *func,
 		goto free;
 	}
 
-	tdev->clk_fuse = devm_clk_get_optional(&pdev->dev, "fuse");
-	if (IS_ERR(tdev->clk_fuse)) {
-		ret = PTR_ERR(tdev->clk_fuse);
+	/* The GPU reads the fuses on every power-up. */
+	clk_fuse = devm_clk_get_optional_enabled(&pdev->dev, "fuse");
+	if (IS_ERR(clk_fuse)) {
+		ret = PTR_ERR(clk_fuse);
 		goto free;
 	}
 
