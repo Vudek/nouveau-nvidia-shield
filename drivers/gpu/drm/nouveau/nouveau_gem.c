@@ -213,12 +213,38 @@ nouveau_ttm_mprotect(struct vm_area_struct *vma, unsigned long start,
 	return 0;
 }
 
+/* The device to keep powered while the CPU maps this buffer, or NULL. */
+static struct device *
+nouveau_gem_mmap_dev(struct ttm_buffer_object *bo)
+{
+	return nouveau_bo(bo)->kind ? nouveau_bdev(bo->bdev)->rpm_dev : NULL;
+}
+
+static void nouveau_ttm_vm_open(struct vm_area_struct *vma)
+{
+	struct device *dev = nouveau_gem_mmap_dev(vma->vm_private_data);
+
+	/* The mapping that is copied or split holds a reference. */
+	if (dev)
+		pm_runtime_get_noresume(dev);
+	ttm_bo_vm_open(vma);
+}
+
+static void nouveau_ttm_vm_close(struct vm_area_struct *vma)
+{
+	struct device *dev = nouveau_gem_mmap_dev(vma->vm_private_data);
+
+	ttm_bo_vm_close(vma);
+	if (dev)
+		pm_runtime_put_autosuspend(dev);
+}
+
 static const struct vm_operations_struct nouveau_ttm_vm_ops = {
 	.fault = nouveau_ttm_fault,
 	.pfn_mkwrite = nouveau_ttm_pfn_mkwrite,
 	.mprotect = nouveau_ttm_mprotect,
-	.open = ttm_bo_vm_open,
-	.close = ttm_bo_vm_close,
+	.open = nouveau_ttm_vm_open,
+	.close = nouveau_ttm_vm_close,
 	.access = nouveau_ttm_vm_access
 };
 
@@ -453,9 +479,23 @@ nouveau_gem_object_vunmap(struct drm_gem_object *gem, struct iosys_map *map)
 static int
 nouveau_gem_object_mmap(struct drm_gem_object *gem, struct vm_area_struct *vma)
 {
-	int ret = nouveau_bo_l2_off(nouveau_gem_object(gem));
+	struct nouveau_bo *nvbo = nouveau_gem_object(gem);
+	struct device *dev = nouveau_gem_mmap_dev(&nvbo->bo);
+	int ret;
 
-	return ret ? ret : drm_gem_ttm_mmap(gem, vma);
+	if (dev) {
+		ret = pm_runtime_get_sync(dev);
+		if (ret < 0 && ret != -EACCES)
+			goto put;
+	}
+
+	ret = nouveau_bo_l2_off(nvbo) ?: drm_gem_ttm_mmap(gem, vma);
+	if (!ret)
+		return 0;
+put:
+	if (dev)
+		pm_runtime_put_autosuspend(dev);
+	return ret;
 }
 
 const struct drm_gem_object_funcs nouveau_gem_object_funcs = {
