@@ -3,6 +3,7 @@
 #include <linux/interconnect.h>
 #include <linux/math64.h>
 #include <linux/moduleparam.h>
+#include <linux/mutex.h>
 #include <linux/overflow.h>
 #include <linux/platform_device.h>
 #include <linux/pm_opp.h>
@@ -73,6 +74,18 @@ struct gk20a_devfreq {
 	/** @opps: Private registration tokens, never lookup references. */
 	struct dev_pm_opp **opps;
 	int nr_opps;
+
+	/** @lock: Serializes GPU access of the callbacks with suspend. */
+	struct mutex lock;
+
+	/** @off: Do not access the GPU, protected by @lock. */
+	bool off;
+
+	/** @resuming: There is no load to report yet, protected by @lock. */
+	bool resuming;
+
+	/** @cur_freq: The last requested frequency in Hz. */
+	unsigned long cur_freq;
 
 	/** @regs: Device registers. */
 	void __iomem *regs;
@@ -250,6 +263,12 @@ static void gk20a_devfreq_set_bw(struct gk20a_devfreq *gdevfreq, unsigned long f
 	icc_set_bw(gdevfreq->icc_write, kBps_to_icc(kbps / 4), 0);
 }
 
+/* Without power or after removal, only report what is known. */
+static bool gk20a_devfreq_is_off(struct nouveau_drm *drm, struct gk20a_devfreq *gdevfreq)
+{
+	return gdevfreq->off || drm_dev_is_unplugged(drm->dev);
+}
+
 static int gk20a_devfreq_target(struct device *dev, unsigned long *freq,
 				u32 flags)
 {
@@ -261,8 +280,11 @@ static int gk20a_devfreq_target(struct device *dev, unsigned long *freq,
 	int nr_pstates = base->func->nr_pstates;
 	int i, ret;
 
-	if (drm_dev_is_unplugged(drm->dev))
-		return -ENODEV;
+	guard(mutex)(&gdevfreq->lock);
+	if (gk20a_devfreq_is_off(drm, gdevfreq)) {
+		*freq = gdevfreq->cur_freq;
+		return 0;
+	}
 
 	for (i = 0; i < nr_pstates - 1; i++)
 		if (pstates[i].base.domain[nv_clk_src_gpc] * GK20A_CLK_GPC_MDIV >= *freq)
@@ -283,21 +305,32 @@ static int gk20a_devfreq_target(struct device *dev, unsigned long *freq,
 	}
 
 	*freq = pstates[i].base.domain[nv_clk_src_gpc] * GK20A_CLK_GPC_MDIV;
+	gdevfreq->cur_freq = *freq;
 	gk20a_devfreq_set_bw(gdevfreq, *freq);
 
 	return 0;
 }
 
-static int gk20a_devfreq_get_cur_freq(struct device *dev, unsigned long *freq)
+static unsigned long gk20a_devfreq_read_freq(struct device *dev,
+					     struct gk20a_devfreq *gdevfreq)
 {
 	struct nouveau_drm *drm = dev_get_drvdata(dev);
 	struct nvkm_subdev *subdev = nvkm_device_subdev(drm->nvkm, NVKM_SUBDEV_CLK, 0);
 	struct nvkm_clk *base = nvkm_clk(subdev);
 
-	if (drm_dev_is_unplugged(drm->dev))
-		return -ENODEV;
+	lockdep_assert_held(&gdevfreq->lock);
+	if (gk20a_devfreq_is_off(drm, gdevfreq))
+		return gdevfreq->cur_freq;
 
-	*freq = nvkm_clk_read(base, nv_clk_src_gpc) * GK20A_CLK_GPC_MDIV;
+	return nvkm_clk_read(base, nv_clk_src_gpc) * GK20A_CLK_GPC_MDIV;
+}
+
+static int gk20a_devfreq_get_cur_freq(struct device *dev, unsigned long *freq)
+{
+	struct gk20a_devfreq *gdevfreq = dev_to_gk20a_devfreq(dev);
+
+	guard(mutex)(&gdevfreq->lock);
+	*freq = gk20a_devfreq_read_freq(dev, gdevfreq);
 
 	return 0;
 }
@@ -318,11 +351,15 @@ static int gk20a_devfreq_get_dev_status(struct device *dev,
 {
 	struct nouveau_drm *drm = dev_get_drvdata(dev);
 	struct gk20a_devfreq *gdevfreq = dev_to_gk20a_devfreq(dev);
-	int ret;
 
-	ret = gk20a_devfreq_get_cur_freq(dev, &status->current_frequency);
-	if (ret)
-		return ret;
+	guard(mutex)(&gdevfreq->lock);
+	status->current_frequency = gk20a_devfreq_read_freq(dev, gdevfreq);
+	if (gk20a_devfreq_is_off(drm, gdevfreq) || gdevfreq->resuming) {
+		/* No total time would ask for the highest frequency. */
+		status->busy_time = 0;
+		status->total_time = NSEC_PER_MSEC;
+		return 0;
+	}
 
 	gk20a_devfreq_update_utilization(gdevfreq);
 
@@ -369,9 +406,12 @@ int gk20a_devfreq_init(struct nvkm_clk *base, struct gk20a_devfreq **gdevfreq)
 	unsigned long freq;
 	int i, ret;
 
-	/* Fail closed until the separate repeated-init/PM contract is in place. */
-	if (*gdevfreq)
-		return -EBUSY;
+	/* The GPU has lost the counter setup with its power. */
+	if (*gdevfreq) {
+		gk20a_pmu_init_perfmon_counter(*gdevfreq);
+		gk20a_devfreq_reset(*gdevfreq);
+		return 0;
+	}
 	if (!drm || !pstates || nr_pstates <= 0)
 		return -EINVAL;
 
@@ -383,6 +423,7 @@ int gk20a_devfreq_init(struct nvkm_clk *base, struct gk20a_devfreq **gdevfreq)
 					  sizeof(*new_gdevfreq->opps), GFP_KERNEL);
 	if (!new_gdevfreq->opps)
 		return -ENOMEM;
+	mutex_init(&new_gdevfreq->lock);
 	new_gdevfreq->profile = gk20a_devfreq_profile;
 	new_gdevfreq->regs = tdev->regs;
 
@@ -402,6 +443,7 @@ int gk20a_devfreq_init(struct nvkm_clk *base, struct gk20a_devfreq **gdevfreq)
 	if (check_mul_overflow((unsigned long)ret, (unsigned long)GK20A_CLK_GPC_MDIV,
 			       &new_gdevfreq->profile.initial_freq))
 		return -ERANGE;
+	new_gdevfreq->cur_freq = new_gdevfreq->profile.initial_freq;
 
 	for (i = 0; i < nr_pstates; i++) {
 		if (check_mul_overflow((unsigned long)pstates[i].base.domain[nv_clk_src_gpc],
@@ -490,9 +532,24 @@ void gk20a_devfreq_fini(struct nvkm_device *device)
 int gk20a_devfreq_resume(struct device *dev)
 {
 	struct gk20a_devfreq *gdevfreq = dev_to_gk20a_devfreq(dev);
+	int ret;
 
 	if (!gdevfreq || !gdevfreq->devfreq)
 		return 0;
+
+	scoped_guard(mutex, &gdevfreq->lock) {
+		gdevfreq->off = false;
+		gdevfreq->resuming = true;
+	}
+
+	/* The clock restarts at its lowest rate. The limits may ask for more. */
+	scoped_guard(mutex, &gdevfreq->devfreq->lock)
+		ret = update_devfreq(gdevfreq->devfreq);
+	if (ret)
+		dev_warn(dev, "failed to restore the GPU clock: %d\n", ret);
+
+	scoped_guard(mutex, &gdevfreq->lock)
+		gdevfreq->resuming = false;
 
 	return devfreq_resume_device(gdevfreq->devfreq);
 }
@@ -509,6 +566,9 @@ int gk20a_devfreq_suspend(struct device *dev)
 	if (ret)
 		return ret;
 
+	guard(mutex)(&gdevfreq->lock);
+	gdevfreq->off = true;
+	gdevfreq->load = 0;
 	icc_set_bw(gdevfreq->icc_read, 0, 0);
 	icc_set_bw(gdevfreq->icc_write, 0, 0);
 	gdevfreq->kbps = 0;
