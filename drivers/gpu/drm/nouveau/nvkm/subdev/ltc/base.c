@@ -67,7 +67,7 @@ void
 nvkm_ltc_invalidate(struct nvkm_ltc *ltc)
 {
 	mutex_lock(&ltc->cache_lock);
-	if (ltc->func->invalidate)
+	if (ltc->func->invalidate && !ltc->off)
 		ltc->func->invalidate(ltc);
 	mutex_unlock(&ltc->cache_lock);
 }
@@ -76,9 +76,24 @@ void
 nvkm_ltc_flush(struct nvkm_ltc *ltc)
 {
 	mutex_lock(&ltc->cache_lock);
-	if (ltc->func->flush)
+	if (ltc->func->flush && !ltc->off)
 		ltc->func->flush(ltc);
 	mutex_unlock(&ltc->cache_lock);
+}
+
+static int
+nvkm_ltc_drain_locked(struct nvkm_ltc *ltc)
+{
+	int ret;
+
+	/* The cache was written back when it stopped. */
+	if (ltc->off)
+		return 0;
+
+	ret = ltc->func->flush(ltc);
+	if (!ret)
+		ret = ltc->func->invalidate(ltc);
+	return ret;
 }
 
 /* Exclude instance-memory operations between the two commands. */
@@ -91,9 +106,7 @@ nvkm_ltc_drain(struct nvkm_ltc *ltc)
 		return -EOPNOTSUPP;
 
 	mutex_lock(&ltc->cache_lock);
-	ret = ltc->func->flush(ltc);
-	if (!ret)
-		ret = ltc->func->invalidate(ltc);
+	ret = nvkm_ltc_drain_locked(ltc);
 	mutex_unlock(&ltc->cache_lock);
 	return ret;
 }
@@ -128,6 +141,32 @@ nvkm_ltc_init(struct nvkm_subdev *subdev)
 	}
 
 	ltc->func->init(ltc);
+
+	mutex_lock(&ltc->cache_lock);
+	ltc->off = false;
+	mutex_unlock(&ltc->cache_lock);
+	return 0;
+}
+
+static int
+nvkm_ltc_fini(struct nvkm_subdev *subdev, enum nvkm_suspend_state suspend)
+{
+	struct nvkm_ltc *ltc = nvkm_ltc(subdev);
+	int ret = 0;
+
+	if (!subdev->device->func->tegra)
+		return 0;
+
+	mutex_lock(&ltc->cache_lock);
+	/* This also runs before the first init. */
+	if (subdev->use.enabled && ltc->func->flush && ltc->func->invalidate)
+		ret = nvkm_ltc_drain_locked(ltc);
+	ltc->off = true;
+	mutex_unlock(&ltc->cache_lock);
+
+	/* Stop anyway. Only a reset can help an L2 cache that hangs. */
+	if (ret)
+		nvkm_error(subdev, "failed to write back the L2 cache: %d\n", ret);
 	return 0;
 }
 
@@ -145,6 +184,7 @@ nvkm_ltc = {
 	.dtor = nvkm_ltc_dtor,
 	.oneinit = nvkm_ltc_oneinit,
 	.init = nvkm_ltc_init,
+	.fini = nvkm_ltc_fini,
 	.intr = nvkm_ltc_intr,
 };
 

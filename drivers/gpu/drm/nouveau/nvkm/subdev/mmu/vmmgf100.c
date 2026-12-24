@@ -192,6 +192,11 @@ gf100_vmm_invalidate(struct nvkm_vmm *vmm, u32 type)
 	u64 addr = 0;
 
 	mutex_lock(&vmm->mmu->mutex);
+	if (vmm->mmu->off) {
+		mutex_unlock(&vmm->mmu->mutex);
+		return;
+	}
+
 	/* Looks like maybe a "free flush slots" counter, the
 	 * faster you write to 0x100cbc to more it decreases.
 	 */
