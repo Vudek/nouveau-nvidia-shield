@@ -91,15 +91,32 @@ nouveau_fence_context_kill(struct nouveau_fence_chan *fctx, int error)
 	}
 	fctx->killed = 1;
 	spin_unlock_irqrestore(&fctx->lock, flags);
+
+	if (fctx->nchan)
+		nvif_chan_wake(fctx->nchan);
 }
 
 void
 nouveau_fence_context_del(struct nouveau_fence_chan *fctx)
 {
-	cancel_work_sync(&fctx->uevent_work);
+	unsigned long flags;
+
 	nouveau_fence_context_kill(fctx, 0);
+
+	/* Wait for active channel waiters to drop their event reference. */
+	spin_lock_irqsave(&fctx->lock, flags);
+	reinit_completion(&fctx->waiters_done);
+	while (fctx->wait_ref) {
+		spin_unlock_irqrestore(&fctx->lock, flags);
+		wait_for_completion(&fctx->waiters_done);
+		spin_lock_irqsave(&fctx->lock, flags);
+	}
+	spin_unlock_irqrestore(&fctx->lock, flags);
+
+	cancel_work_sync(&fctx->uevent_work);
 	nvif_event_dtor(&fctx->event);
 	fctx->dead = 1;
+	fctx->nchan = NULL;
 
 	/*
 	 * Ensure that all accesses to fence->channel complete before freeing
@@ -155,12 +172,17 @@ nouveau_fence_uevent_work(struct work_struct *work)
 		nouveau_fence_update(chan, fctx);
 	}
 	spin_unlock_irqrestore(&fctx->lock, flags);
+	if (fctx->nchan)
+		nvif_chan_wake(fctx->nchan);
 }
 
 static int
 nouveau_fence_wait_uevent_handler(struct nvif_event *event, void *repv, u32 repc)
 {
 	struct nouveau_fence_chan *fctx = container_of(event, typeof(*fctx), event);
+
+	if (fctx->nchan)
+		nvif_chan_wake(fctx->nchan);
 	schedule_work(&fctx->uevent_work);
 	return NVIF_EVENT_KEEP;
 }
@@ -181,6 +203,9 @@ nouveau_fence_context_new(struct nouveau_channel *chan, struct nouveau_fence_cha
 	INIT_LIST_HEAD(&fctx->flip);
 	INIT_LIST_HEAD(&fctx->pending);
 	spin_lock_init(&fctx->lock);
+	init_completion(&fctx->waiters_done);
+	fctx->nchan = &chan->chan;
+	fctx->wait_ref = 0;
 	fctx->context = drm->runl[chan->runlist].context_base + chan->chid;
 
 	if (chan == drm->cechan)
@@ -202,6 +227,65 @@ nouveau_fence_context_new(struct nouveau_channel *chan, struct nouveau_fence_cha
 			      args, __struct_size(args), &fctx->event);
 
 	WARN_ON(ret);
+}
+
+int
+nouveau_fence_wait_arm(struct nvif_chan *nchan)
+{
+	struct nouveau_channel *chan = container_of(nchan, struct nouveau_channel, chan);
+	struct nouveau_fence_chan *fctx = chan->fence;
+	bool have_event = fctx && nvif_event_constructed(&fctx->event);
+	unsigned long flags;
+	int ret = 0;
+
+	if (!fctx)
+		return 0;
+
+	spin_lock_irqsave(&fctx->lock, flags);
+	if (fctx->killed || fctx->dead) {
+		ret = -ENODEV;
+	} else {
+		fctx->wait_ref++;
+		if (!fctx->notify_ref++)
+			nvif_event_allow(&fctx->event);
+		if (!have_event)
+			ret = 1;
+	}
+	spin_unlock_irqrestore(&fctx->lock, flags);
+	return ret;
+}
+
+void
+nouveau_fence_wait_disarm(struct nvif_chan *nchan)
+{
+	struct nouveau_channel *chan = container_of(nchan, struct nouveau_channel, chan);
+	struct nouveau_fence_chan *fctx = chan->fence;
+	unsigned long flags;
+
+	if (!fctx)
+		return;
+
+	spin_lock_irqsave(&fctx->lock, flags);
+	if (WARN_ON_ONCE(fctx->wait_ref <= 0)) {
+		spin_unlock_irqrestore(&fctx->lock, flags);
+		return;
+	}
+	if (!--fctx->wait_ref)
+		complete_all(&fctx->waiters_done);
+	if (!--fctx->notify_ref)
+		nvif_event_block(&fctx->event);
+	spin_unlock_irqrestore(&fctx->lock, flags);
+}
+
+bool
+nouveau_fence_wait_cancelled(struct nvif_chan *nchan)
+{
+	struct nouveau_channel *chan = container_of(nchan, struct nouveau_channel, chan);
+	struct nouveau_fence_chan *fctx = READ_ONCE(chan->fence);
+
+	if (atomic_read(&chan->killed))
+		return true;
+	return fctx && (READ_ONCE(fctx->killed) || READ_ONCE(fctx->dead));
 }
 
 int
@@ -298,9 +382,12 @@ nouveau_fence_wait_legacy(struct dma_fence *f, bool intr, long wait)
 static int
 nouveau_fence_wait_busy(struct nouveau_fence *fence, bool intr)
 {
+	unsigned long sleep_time = NSEC_PER_MSEC / 1000;
 	int ret = 0;
 
 	while (!nouveau_fence_done(fence)) {
+		ktime_t kt;
+
 		if (time_after_eq(jiffies, fence->timeout)) {
 			ret = -EBUSY;
 			break;
@@ -309,6 +396,12 @@ nouveau_fence_wait_busy(struct nouveau_fence *fence, bool intr)
 		__set_current_state(intr ?
 				    TASK_INTERRUPTIBLE :
 				    TASK_UNINTERRUPTIBLE);
+
+		kt = sleep_time;
+		schedule_hrtimeout(&kt, HRTIMER_MODE_REL);
+		sleep_time *= 2;
+		if (sleep_time > NSEC_PER_MSEC)
+			sleep_time = NSEC_PER_MSEC;
 
 		if (intr && signal_pending(current)) {
 			ret = -ERESTARTSYS;
@@ -363,7 +456,12 @@ nouveau_fence_sync(struct nouveau_bo *nvbo, struct nouveau_channel *chan,
 			struct nouveau_fence *f;
 
 			usage = dma_resv_iter_usage(&cursor);
+			/* First pass handles reads/kernel fences, second writes.
+			 * Do not process the read/kernel fences a second time.
+			 */
 			if (i == 0 && usage == DMA_RESV_USAGE_WRITE)
+				continue;
+			if (i == 1 && usage != DMA_RESV_USAGE_WRITE)
 				continue;
 
 			f = nouveau_local_fence(fence, chan->cli->drm);

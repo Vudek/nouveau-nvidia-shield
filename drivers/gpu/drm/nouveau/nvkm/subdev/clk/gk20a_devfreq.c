@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MIT
 #include <linux/clk.h>
 #include <linux/math64.h>
+#include <linux/moduleparam.h>
+#include <linux/overflow.h>
 #include <linux/platform_device.h>
 #include <linux/pm_opp.h>
+#include <linux/devfreq_cooling.h>
 
 #include <drm/drm_managed.h>
 
@@ -55,6 +58,11 @@
 struct gk20a_devfreq {
 	/** @devfreq: devfreq device. */
 	struct devfreq *devfreq;
+	/** @profile: Per-instance callback profile and initial frequency. */
+	struct devfreq_dev_profile profile;
+	/** @opps: Private registration tokens, never lookup references. */
+	struct dev_pm_opp **opps;
+	int nr_opps;
 
 	/** @regs: Device registers. */
 	void __iomem *regs;
@@ -70,7 +78,31 @@ struct gk20a_devfreq {
 
 	/** @time_last_update: Last update time. */
 	ktime_t time_last_update;
+
+	/** @cooling: devfreq thermal cooling device. */
+	struct thermal_cooling_device *cooling;
 };
+
+/*
+ * Runtime-tunable GPU devfreq parameters. The defaults match the values that
+ * were hardcoded before; they can be overridden at module load, e.g.
+ *
+ *   options nouveau gpu_upthreshold=20 gpu_polling_ms=20
+ *
+ * A lower upthreshold makes the GPU ramp up for shorter/burstier work (video
+ * composition, WebRender), at some power/thermal cost.
+ */
+static unsigned int gpu_polling_ms = 50;
+module_param_named(gpu_polling_ms, gpu_polling_ms, uint, 0644);
+MODULE_PARM_DESC(gpu_polling_ms, "GPU devfreq polling interval in ms (default 50)");
+
+static unsigned int gpu_upthreshold = 45;
+module_param_named(gpu_upthreshold, gpu_upthreshold, uint, 0644);
+MODULE_PARM_DESC(gpu_upthreshold, "GPU simple_ondemand upthreshold in percent (default 45)");
+
+static unsigned int gpu_downdifferential = 5;
+module_param_named(gpu_downdifferential, gpu_downdifferential, uint, 0644);
+MODULE_PARM_DESC(gpu_downdifferential, "GPU simple_ondemand down differential in percent (default 5)");
 
 static struct gk20a_devfreq *dev_to_gk20a_devfreq(struct device *dev)
 {
@@ -250,13 +282,23 @@ static int gk20a_devfreq_get_dev_status(struct device *dev,
 	return 0;
 }
 
-static struct devfreq_dev_profile gk20a_devfreq_profile = {
+static const struct devfreq_dev_profile gk20a_devfreq_profile = {
 	.timer = DEVFREQ_TIMER_DELAYED,
 	.polling_ms = 50,
 	.target = gk20a_devfreq_target,
 	.get_cur_freq = gk20a_devfreq_get_cur_freq,
 	.get_dev_status = gk20a_devfreq_get_dev_status,
 };
+
+static void gk20a_devfreq_remove_opps(struct gk20a_devfreq *gdevfreq)
+{
+	while (gdevfreq->nr_opps) {
+		struct dev_pm_opp *opp = gdevfreq->opps[--gdevfreq->nr_opps];
+
+		gdevfreq->opps[gdevfreq->nr_opps] = NULL;
+		dev_pm_opp_remove_owned(opp);
+	}
+}
 
 int gk20a_devfreq_init(struct nvkm_clk *base, struct gk20a_devfreq **gdevfreq)
 {
@@ -266,37 +308,116 @@ int gk20a_devfreq_init(struct nvkm_clk *base, struct gk20a_devfreq **gdevfreq)
 	struct nvkm_pstate *pstates = base->func->pstates;
 	int nr_pstates = base->func->nr_pstates;
 	struct gk20a_devfreq *new_gdevfreq;
-	int i;
+	struct dev_pm_opp *opp;
+	unsigned long freq;
+	int i, ret;
+
+	/* Fail closed until the separate repeated-init/PM contract is in place. */
+	if (*gdevfreq)
+		return -EBUSY;
+	if (!drm || !pstates || nr_pstates <= 0)
+		return -EINVAL;
 
 	new_gdevfreq = drmm_kzalloc(drm->dev, sizeof(struct gk20a_devfreq), GFP_KERNEL);
 	if (!new_gdevfreq)
 		return -ENOMEM;
 
+	new_gdevfreq->opps = drmm_kcalloc(drm->dev, (size_t)nr_pstates,
+					  sizeof(*new_gdevfreq->opps), GFP_KERNEL);
+	if (!new_gdevfreq->opps)
+		return -ENOMEM;
+	new_gdevfreq->profile = gk20a_devfreq_profile;
 	new_gdevfreq->regs = tdev->regs;
 
-	for (i = 0; i < nr_pstates; i++)
-		dev_pm_opp_add(base->subdev.device->dev,
-			       pstates[i].base.domain[nv_clk_src_gpc] * GK20A_CLK_GPC_MDIV, 0);
+	ret = nvkm_clk_read(base, nv_clk_src_gpc);
+	if (ret <= 0)
+		return ret ? ret : -EINVAL;
+	if (check_mul_overflow((unsigned long)ret, (unsigned long)GK20A_CLK_GPC_MDIV,
+			       &new_gdevfreq->profile.initial_freq))
+		return -ERANGE;
+
+	for (i = 0; i < nr_pstates; i++) {
+		if (check_mul_overflow((unsigned long)pstates[i].base.domain[nv_clk_src_gpc],
+				       (unsigned long)GK20A_CLK_GPC_MDIV, &freq) || !freq) {
+			ret = -ERANGE;
+			goto fail_opps;
+		}
+		/* The core either creates this token atomically or rejects a duplicate. */
+		opp = dev_pm_opp_add_owned(device->dev, freq);
+		if (IS_ERR(opp)) {
+			ret = PTR_ERR(opp);
+			goto fail_opps;
+		}
+		new_gdevfreq->opps[new_gdevfreq->nr_opps++] = opp;
+	}
 
 	gk20a_pmu_init_perfmon_counter(new_gdevfreq);
 	gk20a_devfreq_reset(new_gdevfreq);
 
-	gk20a_devfreq_profile.initial_freq =
-		nvkm_clk_read(base, nv_clk_src_gpc) * GK20A_CLK_GPC_MDIV;
+	new_gdevfreq->gov_data.upthreshold = clamp(gpu_upthreshold, 1u, 100u);
+	new_gdevfreq->gov_data.downdifferential =
+		clamp(gpu_downdifferential, 0u,
+		      new_gdevfreq->gov_data.upthreshold - 1);
+	new_gdevfreq->profile.polling_ms = clamp(gpu_polling_ms, 10u, 1000u);
 
-	new_gdevfreq->gov_data.upthreshold = 45;
-	new_gdevfreq->gov_data.downdifferential = 5;
-
+	/* Governor START may schedule a callback before add_device returns. */
+	*gdevfreq = new_gdevfreq;
 	new_gdevfreq->devfreq = devm_devfreq_add_device(device->dev,
-							&gk20a_devfreq_profile,
+							&new_gdevfreq->profile,
 							DEVFREQ_GOV_SIMPLE_ONDEMAND,
 							&new_gdevfreq->gov_data);
-	if (IS_ERR(new_gdevfreq->devfreq))
-		return PTR_ERR(new_gdevfreq->devfreq);
+	if (IS_ERR(new_gdevfreq->devfreq)) {
+		ret = PTR_ERR(new_gdevfreq->devfreq);
+		/* The devfreq core has stopped any START work before returning. */
+		*gdevfreq = NULL;
+		goto fail_opps;
+	}
 
-	*gdevfreq = new_gdevfreq;
+#ifndef NVIF_CHAN_DIAG_NOCOOL
+	new_gdevfreq->cooling =
+		of_devfreq_cooling_register(device->dev->of_node,
+					    new_gdevfreq->devfreq);
+	if (IS_ERR(new_gdevfreq->cooling))
+		new_gdevfreq->cooling = NULL;
+#endif
 
 	return 0;
+fail_opps:
+	gk20a_devfreq_remove_opps(new_gdevfreq);
+	return ret;
+}
+
+void gk20a_devfreq_fini(struct nvkm_device *device)
+{
+	struct nvkm_subdev *subdev;
+	struct nvkm_clk *base;
+	struct gk20a_devfreq *gdevfreq;
+
+	if (!device || !device->func->tegra)
+		return;
+
+	subdev = nvkm_device_subdev(device, NVKM_SUBDEV_CLK, 0);
+	if (!subdev)
+		return;
+	base = nvkm_clk(subdev);
+
+	if (device->chipset == 0x13b)
+		gdevfreq = gp10b_clk(base)->devfreq;
+	else
+		gdevfreq = gk20a_clk(base)->devfreq;
+	if (!gdevfreq || IS_ERR_OR_NULL(gdevfreq->devfreq))
+		return;
+
+#ifndef NVIF_CHAN_DIAG_NOCOOL
+	/* Keep the callback lookup valid until the governor has drained work. */
+	if (gdevfreq->cooling) {
+		devfreq_cooling_unregister(gdevfreq->cooling);
+		gdevfreq->cooling = NULL;
+	}
+#endif
+	devm_devfreq_remove_device(device->dev, gdevfreq->devfreq);
+	gdevfreq->devfreq = NULL;
+	gk20a_devfreq_remove_opps(gdevfreq);
 }
 
 int gk20a_devfreq_resume(struct device *dev)

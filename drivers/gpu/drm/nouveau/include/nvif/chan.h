@@ -4,6 +4,7 @@
  */
 #ifndef __NVIF_CHAN_H__
 #define __NVIF_CHAN_H__
+#include <linux/wait.h>
 #include "push.h"
 
 struct nvif_chan {
@@ -44,11 +45,17 @@ struct nvif_chan {
 
 	struct nvif_push push;
 
+	struct wait_queue_head wait;
+	int (*wait_arm)(struct nvif_chan *chan);
+	void (*wait_disarm)(struct nvif_chan *chan);
+	bool (*wait_cancelled)(struct nvif_chan *chan);
+
 	struct nvif_user *usermode;
 	u32 doorbell_token;
 };
 
 int nvif_chan_dma_wait(struct nvif_chan *, u32 push_nr);
+void nvif_chan_wake(struct nvif_chan *chan);
 
 void nvif_chan_gpfifo_ctor(const struct nvif_chan_func *, void *userd, void *gpfifo, u32 gpfifo_size,
 			   void *push, u64 push_addr, u32 push_size, struct nvif_chan *);

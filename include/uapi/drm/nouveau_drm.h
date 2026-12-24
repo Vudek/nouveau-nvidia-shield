@@ -220,6 +220,52 @@ struct drm_nouveau_gem_cpu_fini {
 	__u32 handle;
 };
 
+/* Range-aware CPU↔GPU cache synchronisation for cached GART BOs.
+ *
+ * offset and size must be multiples of the non-coherent atom size and
+ * must not overflow or extend beyond the BO.  Services exactly the
+ * requested range via dma_sync_single_range_for_{cpu,device}; whole-BO
+ * sync (CPU_PREP/CPU_FINI) is unchanged.
+ */
+#define NOUVEAU_GEM_CPU_PREP_RANGE_SYNC     (1ULL << 8)
+#define NOUVEAU_GEM_CPU_FINI_RANGE_SYNC     (1ULL << 9)
+#define DMA_TO_DEVICE_RANGE                 0
+#define DMA_FROM_DEVICE_RANGE               1
+#define DMA_BIDIRECTIONAL_RANGE             2
+struct drm_nouveau_gem_cpu_prep_range {
+	__u32 handle;
+	__u32 flags;
+	__u64 offset;
+	__u64 size;
+	__u32 direction;
+	__u32 pad;
+};
+
+struct drm_nouveau_gem_cpu_fini_range {
+	__u32 handle;
+	__u32 flags;
+	__u64 offset;
+	__u64 size;
+	__u32 direction;
+	__u32 pad;
+};
+
+/* Experimental GK20A/ARM lifetime pin for a private cached TT allocation.
+ * Call before the first CPU access; pinning does not perform cache sync.
+ * All input fields except handle must be zero. Success returns atom_size
+ * and the global pinned-byte budget. A second pin returns EALREADY.
+ * No explicit unpin: GEM/VM_BIND/mmap references retain the pin until final
+ * destruction and fence retirement. GEM_CLOSE alone does not revoke a map.
+ * Non-private, coherent, imported and unknown DMA backends are unsupported.
+ */
+struct drm_nouveau_gem_pin {
+	__u32 handle;
+	__u32 flags;
+	__u64 atom_size;
+	__u64 budget;
+};
+#define NOUVEAU_GEM_PIN_BUDGET (64ULL * 1024 * 1024)
+
 /**
  * struct drm_nouveau_sync - sync object
  *
@@ -514,6 +560,9 @@ struct drm_nouveau_get_zcull_info {
 #define DRM_NOUVEAU_GEM_CPU_PREP       0x42
 #define DRM_NOUVEAU_GEM_CPU_FINI       0x43
 #define DRM_NOUVEAU_GEM_INFO           0x44
+#define DRM_NOUVEAU_GEM_CPU_PREP_RANGE 0x46
+#define DRM_NOUVEAU_GEM_CPU_FINI_RANGE 0x47
+#define DRM_NOUVEAU_GEM_PIN           0x48
 
 struct drm_nouveau_svm_init {
 	__u64 unmanaged_addr;
@@ -572,6 +621,14 @@ struct drm_nouveau_svm_bind {
 #define DRM_IOCTL_NOUVEAU_GEM_PUSHBUF        DRM_IOWR(DRM_COMMAND_BASE + DRM_NOUVEAU_GEM_PUSHBUF, struct drm_nouveau_gem_pushbuf)
 #define DRM_IOCTL_NOUVEAU_GEM_CPU_PREP       DRM_IOW (DRM_COMMAND_BASE + DRM_NOUVEAU_GEM_CPU_PREP, struct drm_nouveau_gem_cpu_prep)
 #define DRM_IOCTL_NOUVEAU_GEM_CPU_FINI       DRM_IOW (DRM_COMMAND_BASE + DRM_NOUVEAU_GEM_CPU_FINI, struct drm_nouveau_gem_cpu_fini)
+#define DRM_IOCTL_NOUVEAU_GEM_CPU_PREP_RANGE \
+	DRM_IOW(DRM_COMMAND_BASE + DRM_NOUVEAU_GEM_CPU_PREP_RANGE, \
+		struct drm_nouveau_gem_cpu_prep_range)
+#define DRM_IOCTL_NOUVEAU_GEM_CPU_FINI_RANGE \
+	DRM_IOW(DRM_COMMAND_BASE + DRM_NOUVEAU_GEM_CPU_FINI_RANGE, \
+		struct drm_nouveau_gem_cpu_fini_range)
+#define DRM_IOCTL_NOUVEAU_GEM_PIN \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_NOUVEAU_GEM_PIN, struct drm_nouveau_gem_pin)
 #define DRM_IOCTL_NOUVEAU_GEM_INFO           DRM_IOWR(DRM_COMMAND_BASE + DRM_NOUVEAU_GEM_INFO, struct drm_nouveau_gem_info)
 
 #define DRM_IOCTL_NOUVEAU_VM_INIT            DRM_IOWR(DRM_COMMAND_BASE + DRM_NOUVEAU_VM_INIT, struct drm_nouveau_vm_init)

@@ -14,6 +14,8 @@ struct nouveau_sgdma_be {
 	 */
 	struct ttm_tt ttm;
 	struct nouveau_mem *mem;
+	/* Its BO, for nouveau_sgdma_populated() */
+	struct nouveau_bo *nvbo;
 };
 
 void
@@ -72,9 +74,7 @@ nouveau_sgdma_create_ttm(struct ttm_buffer_object *bo, uint32_t page_flags)
 	struct nouveau_sgdma_be *nvbe;
 	enum ttm_caching caching;
 
-	if (nvbo->force_coherent)
-		caching = ttm_uncached;
-	else if (drm->agp.bridge)
+	if (nvbo->force_coherent || drm->agp.bridge)
 		caching = ttm_write_combined;
 	else
 		caching = ttm_cached;
@@ -87,5 +87,15 @@ nouveau_sgdma_create_ttm(struct ttm_buffer_object *bo, uint32_t page_flags)
 		kfree(nvbe);
 		return NULL;
 	}
+	nvbe->nvbo = nvbo;
 	return &nvbe->ttm;
+}
+
+/* New pages, zeroed or swapped in by the CPU: sync them before the GPU's use */
+void
+nouveau_sgdma_populated(struct ttm_tt *ttm)
+{
+	struct nouveau_sgdma_be *nvbe = (struct nouveau_sgdma_be *)ttm;
+
+	nvbe->nvbo->sync_pending = true;
 }

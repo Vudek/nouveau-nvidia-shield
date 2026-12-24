@@ -29,6 +29,12 @@ extern int nouveau_gem_ioctl_cpu_prep(struct drm_device *, void *,
 				      struct drm_file *);
 extern int nouveau_gem_ioctl_cpu_fini(struct drm_device *, void *,
 				      struct drm_file *);
+extern int nouveau_gem_ioctl_pin(struct drm_device *dev, void *data, struct drm_file *file_priv);
+extern int nouveau_gem_ioctl_cpu_prep_range(struct drm_device *dev, void *data,
+					    struct drm_file *file_priv);
+extern int nouveau_gem_ioctl_cpu_fini_range(struct drm_device *dev, void *data,
+					    struct drm_file *file_priv);
+extern int nouveau_gem_range_direction_from_uapi(u32 dir);
 extern int nouveau_gem_ioctl_info(struct drm_device *, void *,
 				  struct drm_file *);
 

@@ -214,10 +214,12 @@ gk20a_pllg_slide(struct gk20a_clk *clk, u32 n)
 	struct nvkm_subdev *subdev = &clk->base.subdev;
 	struct nvkm_device *device = subdev->device;
 	struct gk20a_pll pll;
+	u32 old_n;
 	int ret = 0;
 
 	/* get old coefficients */
 	gk20a_pllg_read_mnp(clk, &pll);
+	old_n = pll.n;
 	/* do nothing if NDIV is the same */
 	if (n == pll.n)
 		return 0;
@@ -238,11 +240,17 @@ gk20a_pllg_slide(struct gk20a_clk *clk, u32 n)
 		  BIT(GPCPLL_NDIV_SLOWDOWN_EN_DYNRAMP_SHIFT),
 		  BIT(GPCPLL_NDIV_SLOWDOWN_EN_DYNRAMP_SHIFT));
 
-	/* wait for ramping to complete */
-	if (nvkm_wait_usec(device, 500, GPC_BCAST_NDIV_SLOWDOWN_DEBUG,
+	/* wait for ramping to complete.  The vendor loop waits 500
+	 * iterations of udelay(1) plus MMIO reads (~2-5 ms), so the
+	 * mainline 500 us conversion is too short for large NDIV steps.
+	 */
+	if (nvkm_wait_usec(device, 20000, GPC_BCAST_NDIV_SLOWDOWN_DEBUG,
 		GPC_BCAST_NDIV_SLOWDOWN_DEBUG_PLL_DYNRAMP_DONE_SYNCED_MASK,
-		GPC_BCAST_NDIV_SLOWDOWN_DEBUG_PLL_DYNRAMP_DONE_SYNCED_MASK) < 0)
+		GPC_BCAST_NDIV_SLOWDOWN_DEBUG_PLL_DYNRAMP_DONE_SYNCED_MASK) < 0) {
+		nvkm_error(subdev, "gpcpll ramp timeout old_n=%u new_n=%u\n",
+			   old_n, n);
 		ret = -ETIMEDOUT;
+	}
 
 	/* exit slowdown mode */
 	nvkm_mask(device, GPCPLL_NDIV_SLOWDOWN,

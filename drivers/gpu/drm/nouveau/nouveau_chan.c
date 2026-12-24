@@ -38,6 +38,45 @@
 
 MODULE_PARM_DESC(vram_pushbuf, "Create DMA push buffers in VRAM");
 int nouveau_vram_pushbuf;
+
+#ifdef NVIF_CHAN_DEBUG_DUMP
+/*
+ * nv50cal E3: called from nvif_chan_gpfifo_dump() on a GPFIFO timeout.
+ * Memory-only dump already told us WHERE the front-end is; this reads the
+ * PFIFO/PMC interrupt and scheduler registers to tell WHY it stopped.
+ * All offsets are the ones the nvkm gk104/gk20a FIFO driver itself uses.
+ */
+static void
+nouveau_chan_debug_dump(struct nvif_chan *nchan, const char *why)
+{
+	struct nouveau_channel *chan = container_of(nchan, struct nouveau_channel, chan);
+	struct nouveau_drm *drm = chan->cli->drm;
+	struct nvkm_device *device = drm->nvkm;
+	int i;
+
+	pr_err("nv50cal H[%s]: chid=%u runlist=%u inst=0x%llx\n",
+	       why, chan->chid, chan->runlist, (unsigned long long)chan->inst);
+
+	pr_err("nv50cal H[%s]: PFIFO_INTR_0=%08x INTR_EN_0=%08x\n", why,
+	       nvkm_rd32(device, 0x002100), nvkm_rd32(device, 0x002140));
+	pr_err("nv50cal H[%s]: BIND=%08x CHSW=%08x DROPPED_MMU=%08x RUNLIST_INTR=%08x\n", why,
+	       nvkm_rd32(device, 0x00252c), nvkm_rd32(device, 0x00256c),
+	       nvkm_rd32(device, 0x00259c), nvkm_rd32(device, 0x002a00));
+	pr_err("nv50cal H[%s]: ENG_INTR=%08x RL_FAULT=%08x RL_BLOCK=%08x PREEMPT=%08x\n", why,
+	       nvkm_rd32(device, 0x002628), nvkm_rd32(device, 0x00262c),
+	       nvkm_rd32(device, 0x002630), nvkm_rd32(device, 0x002634));
+	pr_err("nv50cal H[%s]: PMC_INTR_0=%08x PMC_INTR_EN_0=%08x\n", why,
+	       nvkm_rd32(device, 0x00000100), nvkm_rd32(device, 0x00000140));
+
+	for (i = 0; i < 8; i++)
+		pr_err("nv50cal H[%s]: RL[%d] PENDING=%08x RUNQ=%08x\n", why, i,
+		       nvkm_rd32(device, 0x002284 + i * 0x08),
+		       nvkm_rd32(device, 0x002390 + i * 0x04));
+	for (i = 0; i < 4; i++)
+		pr_err("nv50cal H[%s]: ENGN[%d]=%08x\n", why, i,
+		       nvkm_rd32(device, 0x002640 + i * 0x08));
+}
+#endif
 module_param_named(vram_pushbuf, nouveau_vram_pushbuf, int, 0400);
 
 void
@@ -90,6 +129,14 @@ nouveau_channel_del(struct nouveau_channel **pchan)
 {
 	struct nouveau_channel *chan = *pchan;
 	if (chan) {
+		/*
+		 * Drop the kill-event subscription first.  Its handler
+		 * dereferences chan->fence, which the fence context teardown
+		 * below frees, so leaving it armed across the teardown leaves
+		 * a window for a use-after-free.
+		 */
+		nvif_event_dtor(&chan->kill);
+
 		if (chan->fence)
 			nouveau_fence(chan->cli->drm)->context_del(chan);
 
@@ -100,7 +147,6 @@ nouveau_channel_del(struct nouveau_channel **pchan)
 		nvif_object_dtor(&chan->nvsw);
 		nvif_object_dtor(&chan->gart);
 		nvif_object_dtor(&chan->vram);
-		nvif_event_dtor(&chan->kill);
 		nvif_object_dtor(&chan->user);
 		nvif_mem_dtor(&chan->mem_userd);
 		nouveau_vma_del(&chan->sema.vma);
@@ -192,7 +238,8 @@ nouveau_channel_prep(struct nouveau_cli *cli,
 		chan->push.addr = chan->push.vma->addr;
 
 		if (device->info.family >= NV_DEVICE_INFO_V0_FERMI) {
-			return nouveau_bo_new_map_gpu(cli, NOUVEAU_GEM_DOMAIN_GART, PAGE_SIZE,
+			return nouveau_bo_new_map_gpu(cli, NOUVEAU_GEM_DOMAIN_GART |
+						      NOUVEAU_GEM_DOMAIN_COHERENT, PAGE_SIZE,
 						      &chan->sema.bo, &chan->sema.vma);
 		}
 
@@ -458,6 +505,14 @@ nouveau_channel_init(struct nouveau_channel *chan, u32 vram, u32 gart)
 		if (ret)
 			return ret;
 	}
+
+	chan->chan.wait_arm = nouveau_fence_wait_arm;
+	chan->chan.wait_disarm = nouveau_fence_wait_disarm;
+	chan->chan.wait_cancelled = nouveau_fence_wait_cancelled;
+
+#ifdef NVIF_CHAN_DEBUG_DUMP
+	chan->chan.debug_dump = nouveau_chan_debug_dump;
+#endif
 
 	chan->dma.put = 0;
 	chan->dma.cur = chan->dma.put;

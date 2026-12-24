@@ -4,6 +4,8 @@
 #include <drm/drm_gem.h>
 #include <drm/ttm/ttm_bo.h>
 #include <drm/ttm/ttm_placement.h>
+#include <linux/dma-mapping.h>
+#include <linux/workqueue.h>
 
 struct nouveau_channel;
 struct nouveau_cli;
@@ -26,12 +28,33 @@ struct nouveau_bo {
 	struct list_head entry;
 	int pbbo_index;
 	bool validate_mapped;
+	/* A kernel mapping of it (kmap, vmap) lasts: the CPU may write
+	 * through it at any time
+	 */
+	bool cpu_kmapped;
+	/* The nvbo->kmap mapping is persistent (nouveau_bo_map), not a
+	 * temporary validation mapping
+	 */
+	bool kmap_persistent;
+	/* Userspace faulted a mapping of it in since the last sync, and may
+	 * have written through it: to pages dirty_first to dirty_last
+	 */
+	bool cpu_dirty;
+	unsigned long dirty_first;
+	unsigned long dirty_last;
+	/* The CPU filled its pages (allocated, moved, swapped in) since the
+	 * last validation
+	 */
+	bool sync_pending;
 
 	/* Root GEM object we derive the dma_resv of in case this BO is not
 	 * shared between VMs.
 	 */
 	struct drm_gem_object *r_obj;
 	bool no_share;
+	/* Lifetime pin for the private ARM cache-sync path, under bo.base.resv. */
+	bool user_pin;
+	struct work_struct user_pin_work;
 
 	/* GPU address space is independent of CPU word size */
 	uint64_t offset;
@@ -85,8 +108,19 @@ vm_fault_t nouveau_ttm_fault_reserve_notify(struct ttm_buffer_object *bo);
 void nouveau_bo_fence(struct nouveau_bo *, struct nouveau_fence *, bool exclusive);
 int  nouveau_bo_validate(struct nouveau_bo *, bool interruptible,
 			 bool no_wait_gpu);
+int  nouveau_bo_validate_write_only(struct nouveau_bo *, bool interruptible,
+				    bool no_wait_gpu);
 void nouveau_bo_sync_for_device(struct nouveau_bo *nvbo);
+void nouveau_bo_sync_dirty(struct nouveau_bo *nvbo);
 void nouveau_bo_sync_for_cpu(struct nouveau_bo *nvbo);
+int nouveau_bo_user_pin_locked(struct nouveau_bo *nvbo);
+void nouveau_bo_user_pin_release_locked(struct nouveau_bo *nvbo);
+int nouveau_bo_sync_range_for_device(struct nouveau_bo *nvbo,
+				     u64 offset, u64 size,
+				     enum dma_data_direction direction);
+int nouveau_bo_sync_range_for_cpu(struct nouveau_bo *nvbo,
+				  u64 offset, u64 size,
+				  enum dma_data_direction direction);
 void nouveau_bo_add_io_reserve_lru(struct ttm_buffer_object *bo);
 void nouveau_bo_del_io_reserve_lru(struct ttm_buffer_object *bo);
 

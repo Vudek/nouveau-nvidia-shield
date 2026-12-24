@@ -6,6 +6,8 @@
 #include "nouveau_drv.h"
 #include "nouveau_sched.h"
 
+#include <nvif/chan.h>
+
 struct nouveau_exec_job_args {
 	struct drm_file *file_priv;
 	struct nouveau_sched *sched;
@@ -36,6 +38,14 @@ struct nouveau_exec_job {
 		struct drm_nouveau_exec_push *s;
 		u32 count;
 	} push;
+
+#ifdef NVIF_CHAN_DEBUG_DUMP
+	/* nv50cal E4: userspace push metadata, scanned at submit time. */
+	struct {
+		u8 kind;
+		u32 payload;
+	} *push_diag;
+#endif
 };
 
 #define to_nouveau_exec_job(job)		\

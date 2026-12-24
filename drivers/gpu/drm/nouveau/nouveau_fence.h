@@ -2,11 +2,13 @@
 #ifndef __NOUVEAU_FENCE_H__
 #define __NOUVEAU_FENCE_H__
 
+#include <linux/completion.h>
 #include <linux/dma-fence.h>
 #include <nvif/event.h>
 
 struct nouveau_drm;
 struct nouveau_bo;
+struct nvif_chan;
 
 struct nouveau_fence {
 	struct dma_fence base;
@@ -52,6 +54,9 @@ struct nouveau_fence_chan {
 
 	struct work_struct uevent_work;
 	struct nvif_event event;
+	struct nvif_chan *nchan;
+	struct completion waiters_done;
+	int wait_ref;
 	int notify_ref, dead, killed;
 };
 
@@ -71,6 +76,10 @@ void nouveau_fence_context_new(struct nouveau_channel *, struct nouveau_fence_ch
 void nouveau_fence_context_del(struct nouveau_fence_chan *);
 void nouveau_fence_context_free(struct nouveau_fence_chan *);
 void nouveau_fence_context_kill(struct nouveau_fence_chan *, int error);
+
+int nouveau_fence_wait_arm(struct nvif_chan *nchan);
+void nouveau_fence_wait_disarm(struct nvif_chan *nchan);
+bool nouveau_fence_wait_cancelled(struct nvif_chan *nchan);
 
 int nv04_fence_create(struct nouveau_drm *);
 int nv04_fence_mthd(struct nouveau_channel *, u32, u32, u32);

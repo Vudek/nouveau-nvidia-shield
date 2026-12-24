@@ -43,6 +43,7 @@
 #include <core/option.h>
 #include <core/pci.h>
 #include <core/tegra.h>
+#include <subdev/clk/gk20a_devfreq.h>
 
 #include <nvif/driver.h>
 #include <nvif/fifo.h>
@@ -714,6 +715,8 @@ fail_wq:
 static void
 nouveau_drm_device_del(struct nouveau_drm *drm)
 {
+	gk20a_devfreq_fini(drm->nvkm);
+
 	if (drm->dev)
 		drm_dev_put(drm->dev);
 
@@ -921,6 +924,8 @@ nouveau_drm_device_remove(struct nouveau_drm *drm)
 	struct nvkm_device *device = drm->nvkm;
 
 	drm_dev_unplug(drm->dev);
+	/* Drain devfreq callbacks while DRM, CLK and their MMIO are still alive. */
+	gk20a_devfreq_fini(device);
 
 	nouveau_drm_device_fini(drm);
 	nouveau_drm_device_del(drm);
@@ -1311,6 +1316,11 @@ nouveau_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(NOUVEAU_GEM_PUSHBUF, nouveau_gem_ioctl_pushbuf, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(NOUVEAU_GEM_CPU_PREP, nouveau_gem_ioctl_cpu_prep, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(NOUVEAU_GEM_CPU_FINI, nouveau_gem_ioctl_cpu_fini, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(NOUVEAU_GEM_CPU_PREP_RANGE,
+			 nouveau_gem_ioctl_cpu_prep_range, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(NOUVEAU_GEM_CPU_FINI_RANGE,
+			 nouveau_gem_ioctl_cpu_fini_range, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(NOUVEAU_GEM_PIN, nouveau_gem_ioctl_pin, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(NOUVEAU_GEM_INFO, nouveau_gem_ioctl_info, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(NOUVEAU_VM_INIT, nouveau_uvmm_ioctl_vm_init, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(NOUVEAU_VM_BIND, nouveau_uvmm_ioctl_vm_bind, DRM_RENDER_ALLOW),

@@ -85,6 +85,63 @@
  * the corresponding VM_BIND jobs they depend on - attached to them.
  */
 
+#ifdef NVIF_CHAN_DEBUG_DUMP
+/*
+ * nv50cal E4: scan a userspace pushbuffer mapped by the VM_BIND/EXEC path.
+ * Called after drm_gpuvm_exec_validate(), while the BO is still locked and
+ * resident, so kmap/read below are safe.
+ */
+static void
+nouveau_exec_push_diag(struct drm_gem_object *obj, u64 offset, u32 length,
+		       u8 *kind, u32 *payload)
+{
+	struct nouveau_bo *nvbo = container_of(obj, struct nouveau_bo, bo.base);
+	const u32 max_dw = 256;
+	u32 dwords = min_t(u32, length >> 2, max_dw);
+	u32 i;
+
+	*kind = NVIF_CHAN_USER_NONE;
+	*payload = 0;
+	if (!dwords)
+		return;
+
+	if (!nvbo->kmap.virtual) {
+		if (ttm_bo_kmap(&nvbo->bo, 0, PFN_UP(nvbo->bo.base.size),
+				&nvbo->kmap))
+			return;
+	}
+
+	for (i = 0; i < dwords; ) {
+		u32 h = nouveau_bo_rd32(nvbo, (offset >> 2) + i);
+		u32 op = (h >> 29) & 7, sub = (h >> 13) & 7;
+		u32 mthd = (h & 0xfff) << 2, cnt = (h >> 16) & 0x1fff, n;
+
+		if (op == 7 || op == 4) {
+			i++;
+			continue;
+		}
+		if (op != 1 && op != 3 && op != 5)
+			break;
+		n = (op == 5) ? 1 : cnt;
+		if (i + 1 + n > dwords)
+			break;
+		if (sub == 0 && mthd == 0x0010 && n >= 4) {
+			u32 d = nouveau_bo_rd32(nvbo, (offset >> 2) + i + 4);
+			u32 opc = d & 0xf;
+
+			*payload = nouveau_bo_rd32(nvbo, (offset >> 2) + i + 3);
+			if (opc == 1 || opc == 4 || opc == 8)
+				*kind = NVIF_CHAN_USER_ACQUIRE;
+			else if (opc == 2 && *kind != NVIF_CHAN_USER_ACQUIRE)
+				*kind = NVIF_CHAN_USER_RELEASE;
+			else if (*kind == NVIF_CHAN_USER_NONE)
+				*kind = NVIF_CHAN_USER_OTHER;
+		}
+		i += 1 + n;
+	}
+}
+#endif
+
 static int
 nouveau_exec_job_submit(struct nouveau_job *job,
 			struct drm_gpuvm_exec *vme)
@@ -92,6 +149,14 @@ nouveau_exec_job_submit(struct nouveau_job *job,
 	struct nouveau_exec_job *exec_job = to_nouveau_exec_job(job);
 	struct nouveau_cli *cli = job->cli;
 	struct nouveau_uvmm *uvmm = nouveau_cli_uvmm(cli);
+#ifdef NVIF_CHAN_DEBUG_DUMP
+	struct {
+		struct drm_gem_object *obj;
+		u64 offset;
+		u32 length;
+	} *tmp = NULL;
+	int i;
+#endif
 	int ret;
 
 	/* Create a new fence, but do not emit yet. */
@@ -99,21 +164,75 @@ nouveau_exec_job_submit(struct nouveau_job *job,
 	if (ret)
 		return ret;
 
+#ifdef NVIF_CHAN_DEBUG_DUMP
+	/*
+	 * Resolve the push VAs while the GPUVMM tree is locked.  The BO
+	 * references are dropped after the scan below.
+	 */
+	if (exec_job->push.count)
+		tmp = kcalloc(exec_job->push.count, sizeof(*tmp), GFP_KERNEL);
+#endif
+
 	nouveau_uvmm_lock(uvmm);
+#ifdef NVIF_CHAN_DEBUG_DUMP
+	if (tmp) {
+		for (i = 0; i < exec_job->push.count; i++) {
+			struct drm_nouveau_exec_push *p = &exec_job->push.s[i];
+			struct drm_gpuva *va =
+				drm_gpuva_find(&uvmm->base, p->va, p->va_len);
+
+			if (!va || !va->vm_bo || !va->vm_bo->obj)
+				continue;
+			if (p->va < va->va.addr ||
+			    p->va + p->va_len > va->va.addr + va->va.range)
+				continue;
+
+			tmp[i].obj = va->vm_bo->obj;
+			drm_gem_object_get(tmp[i].obj);
+			tmp[i].offset = va->gem.offset + (p->va - va->va.addr);
+			tmp[i].length = p->va_len;
+		}
+	}
+#endif
 	ret = drm_gpuvm_exec_lock(vme);
 	if (ret) {
 		nouveau_uvmm_unlock(uvmm);
-		return ret;
+		goto err_diag;
 	}
 	nouveau_uvmm_unlock(uvmm);
 
 	ret = drm_gpuvm_exec_validate(vme);
 	if (ret) {
 		drm_gpuvm_exec_unlock(vme);
-		return ret;
+		goto err_diag;
 	}
 
+#ifdef NVIF_CHAN_DEBUG_DUMP
+	if (tmp) {
+		for (i = 0; i < exec_job->push.count; i++) {
+			if (!tmp[i].obj)
+				continue;
+			nouveau_exec_push_diag(tmp[i].obj, tmp[i].offset,
+					       tmp[i].length,
+					       &exec_job->push_diag[i].kind,
+					       &exec_job->push_diag[i].payload);
+			drm_gem_object_put(tmp[i].obj);
+		}
+		kfree(tmp);
+	}
+#endif
 	return 0;
+
+err_diag:
+#ifdef NVIF_CHAN_DEBUG_DUMP
+	if (tmp) {
+		for (i = 0; i < exec_job->push.count; i++)
+			if (tmp[i].obj)
+				drm_gem_object_put(tmp[i].obj);
+		kfree(tmp);
+	}
+#endif
+	return ret;
 }
 
 static void
@@ -144,6 +263,11 @@ nouveau_exec_job_run(struct nouveau_job *job)
 		bool no_prefetch = p->flags & DRM_NOUVEAU_EXEC_PUSH_NO_PREFETCH;
 
 		nvif_chan_gpfifo_push(&chan->chan, p->va, p->va_len, no_prefetch);
+#ifdef NVIF_CHAN_DEBUG_DUMP
+		nvif_chan_gpfifo_user_diag(&chan->chan,
+					   exec_job->push_diag[i].kind,
+					   exec_job->push_diag[i].payload);
+#endif
 	}
 
 	nvif_chan_gpfifo_post(&chan->chan);
@@ -173,6 +297,9 @@ nouveau_exec_job_free(struct nouveau_job *job)
 	nouveau_job_free(job);
 
 	kfree(exec_job->fence);
+#ifdef NVIF_CHAN_DEBUG_DUMP
+	kfree(exec_job->push_diag);
+#endif
 	kfree(exec_job->push.s);
 	kfree(exec_job);
 }
@@ -233,6 +360,14 @@ nouveau_exec_job_init(struct nouveau_exec_job **pjob,
 			ret = -ENOMEM;
 			goto err_free_job;
 		}
+#ifdef NVIF_CHAN_DEBUG_DUMP
+		job->push_diag = kcalloc(job->push.count,
+					 sizeof(*job->push_diag), GFP_KERNEL);
+		if (!job->push_diag) {
+			ret = -ENOMEM;
+			goto err_free_pushs;
+		}
+#endif
 	}
 
 	args.file_priv = __args->file_priv;
@@ -258,6 +393,9 @@ nouveau_exec_job_init(struct nouveau_exec_job **pjob,
 	return 0;
 
 err_free_pushs:
+#ifdef NVIF_CHAN_DEBUG_DUMP
+	kfree(job->push_diag);
+#endif
 	kfree(job->push.s);
 err_free_job:
 	kfree(job);

@@ -25,6 +25,8 @@
  */
 
 #include <drm/drm_gem_ttm_helper.h>
+#include <linux/dma-mapping.h>
+#include <linux/mm.h>
 
 #include "nouveau_drv.h"
 #include "nouveau_dma.h"
@@ -38,6 +40,39 @@
 
 #include <nvif/class.h>
 #include <nvif/push206e.h>
+
+/*
+ * Pages first to first + count - 1 of the BO may be written through a
+ * userspace mapping. Reserved.
+ */
+static void nouveau_bo_mark_dirty(struct nouveau_bo *nvbo, unsigned long first,
+				  unsigned long count)
+{
+	struct nouveau_drm *drm = nouveau_bdev(nvbo->bo.bdev);
+	struct drm_vma_offset_node *node = &nvbo->bo.base.vma_node;
+	unsigned long pages = drm_vma_node_size(node);
+	unsigned long last;
+
+	/* No cache to clean: don't revoke the mappings for nothing */
+	if (nvbo->force_coherent || !dma_dev_need_sync(drm->dev->dev))
+		return;
+
+	if (!pages || first >= pages || !count)
+		return;
+	count = min_t(unsigned long, count, pages - first);
+	if (!count)
+		return;
+	last = first + count - 1;
+
+	if (!nvbo->cpu_dirty) {
+		nvbo->dirty_first = first;
+		nvbo->dirty_last = last;
+		nvbo->cpu_dirty = true;
+	} else {
+		nvbo->dirty_first = min(nvbo->dirty_first, first);
+		nvbo->dirty_last = max(nvbo->dirty_last, last);
+	}
+}
 
 static vm_fault_t nouveau_ttm_fault(struct vm_fault *vmf)
 {
@@ -54,8 +89,27 @@ static vm_fault_t nouveau_ttm_fault(struct vm_fault *vmf)
 	if (ret)
 		goto error_unlock;
 
+	/*
+	 * ttm_bo_vm_fault_reserved() maps this page and up to the next ones.
+	 * After the notify, which can validate the BO and so consume a mark.
+	 * Read faults get a read-only PTE and do not dirty the BO; a later CPU
+	 * write faults again and pfn_mkwrite marks the dirty page and upgrades
+	 * the PTE. This keeps readback staging pages clean across GPU writes.
+	 */
+	if (vmf->flags & FAULT_FLAG_WRITE)
+		nouveau_bo_mark_dirty(nouveau_bo(bo),
+				      vmf->pgoff -
+				      drm_vma_node_start(&bo->base.vma_node),
+				      TTM_BO_VM_NUM_PREFAULT);
 	nouveau_bo_del_io_reserve_lru(bo);
 	prot = vm_get_page_prot(vma->vm_flags);
+	if (!(vmf->flags & FAULT_FLAG_WRITE)) {
+#ifdef CONFIG_ARM
+		prot = __pgprot_modify(prot, L_PTE_RDONLY, L_PTE_RDONLY);
+#else
+		prot = pgprot_modify(prot, PAGE_READONLY);
+#endif
+	}
 	ret = ttm_bo_vm_fault_reserved(vmf, prot, TTM_BO_VM_NUM_PREFAULT);
 	nouveau_bo_add_io_reserve_lru(bo);
 	if (ret == VM_FAULT_RETRY && !(vmf->flags & FAULT_FLAG_RETRY_NOWAIT))
@@ -66,12 +120,113 @@ error_unlock:
 	return ret;
 }
 
+static vm_fault_t
+nouveau_ttm_pfn_mkwrite(struct vm_fault *vmf)
+{
+	struct ttm_buffer_object *bo = vmf->vma->vm_private_data;
+	unsigned int save_flags = vmf->flags;
+	vm_fault_t ret;
+
+	/*
+	 * mkwrite() does not handle VM_FAULT_RETRY; reserve without the
+	 * retry path, as vmwgfx does for TTM pfn_mkwrite.
+	 */
+	vmf->flags &= ~FAULT_FLAG_ALLOW_RETRY;
+	ret = ttm_bo_vm_reserve(bo, vmf);
+	vmf->flags = save_flags;
+	if (ret)
+		return ret;
+
+	nouveau_bo_mark_dirty(nouveau_bo(bo),
+			      vmf->pgoff -
+			      drm_vma_node_start(&bo->base.vma_node), 1);
+	dma_resv_unlock(bo->base.resv);
+	return 0;
+}
+
+static int nouveau_ttm_vm_access(struct vm_area_struct *vma, unsigned long addr,
+				 void *buf, int len, int write)
+{
+	struct ttm_buffer_object *bo = vma->vm_private_data;
+	int ret;
+
+	/*
+	 * ttm_bo_vm_access() writes under a reservation of its own, which a
+	 * validation could take between a mark and the write: mark the BO as
+	 * needing a full sync on its next validation instead
+	 */
+	if (write) {
+		ret = ttm_bo_reserve(bo, true, false, NULL);
+		if (ret)
+			return ret;
+		nouveau_bo(bo)->sync_pending = true;
+		ttm_bo_unreserve(bo);
+	}
+
+	return ttm_bo_vm_access(vma, addr, buf, len, write);
+}
+
+static int
+nouveau_ttm_mprotect(struct vm_area_struct *vma, unsigned long start,
+		     unsigned long end, unsigned long newflags)
+{
+	struct ttm_buffer_object *bo = vma->vm_private_data;
+	struct drm_vma_offset_node *node = &bo->base.vma_node;
+	unsigned long pages = drm_vma_node_size(node);
+	unsigned long node_start = drm_vma_node_start(node);
+	unsigned long first;
+
+	if (!(newflags & VM_WRITE) || (vma->vm_flags & VM_WRITE))
+		return 0;
+
+	/* mprotect can make existing read-only PTEs writable without a
+	 * pfn_mkwrite fault. Zap just this BO range so the next access
+	 * refaults and goes through fault/pfn_mkwrite dirty tracking.
+	 */
+	if (!pages || start < vma->vm_start || end > vma->vm_end)
+		return 0;
+	first = vma->vm_pgoff - node_start +
+		((start - vma->vm_start) >> PAGE_SHIFT);
+	if (first >= pages)
+		return 0;
+	pages = min(pages - first, (end - start) >> PAGE_SHIFT);
+	if (pages)
+		unmap_mapping_pages(bo->bdev->dev_mapping, node_start + first,
+				    pages, true);
+	return 0;
+}
+
 static const struct vm_operations_struct nouveau_ttm_vm_ops = {
 	.fault = nouveau_ttm_fault,
+	.pfn_mkwrite = nouveau_ttm_pfn_mkwrite,
+	.mprotect = nouveau_ttm_mprotect,
 	.open = ttm_bo_vm_open,
 	.close = ttm_bo_vm_close,
-	.access = ttm_bo_vm_access
+	.access = nouveau_ttm_vm_access
 };
+
+static void
+nouveau_gem_user_pin_work(struct work_struct *work)
+{
+	struct nouveau_bo *nvbo = container_of(work, struct nouveau_bo, user_pin_work);
+	struct dma_resv *resv = nvbo->bo.base.resv;
+
+	/* Do not hold the shared UVMM reservation while waiting: VM_BIND work
+	 * may need that lock in order to signal its fence. Recheck under lock.
+	 * A hung GPU retains the bounded charge rather than freeing live pages.
+	 */
+	for (;;) {
+		dma_resv_wait_timeout(resv, DMA_RESV_USAGE_BOOKKEEP, false,
+				      MAX_SCHEDULE_TIMEOUT);
+		dma_resv_lock(resv, NULL);
+		if (dma_resv_test_signaled(resv, DMA_RESV_USAGE_BOOKKEEP))
+			break;
+		dma_resv_unlock(resv);
+	}
+	nouveau_bo_user_pin_release_locked(nvbo);
+	dma_resv_unlock(resv);
+	nouveau_gem_object_del(&nvbo->bo.base);
+}
 
 void
 nouveau_gem_object_del(struct drm_gem_object *gem)
@@ -80,6 +235,17 @@ nouveau_gem_object_del(struct drm_gem_object *gem)
 	struct nouveau_drm *drm = nouveau_bdev(nvbo->bo.bdev);
 	struct device *dev = drm->dev->dev;
 	int ret;
+
+	/* TTM's release path warns about pins and may clear them before its
+	 * delayed deletion. Retire our pin first, without blocking GEM_CLOSE.
+	 * The TTM reference and nvbo->r_obj keep BO/reservation alive. Use the
+	 * TTM queue so device teardown drains this work before driver removal.
+	 */
+	if (nvbo->user_pin) {
+		INIT_WORK(&nvbo->user_pin_work, nouveau_gem_user_pin_work);
+		queue_work(nvbo->bo.bdev->wq, &nvbo->user_pin_work);
+		return;
+	}
 
 	ret = pm_runtime_get_sync(dev);
 	if (WARN_ON(ret < 0 && ret != -EACCES)) {
@@ -214,6 +380,20 @@ nouveau_gem_object_close(struct drm_gem_object *gem, struct drm_file *file_priv)
 	ttm_bo_unreserve(&nvbo->bo);
 }
 
+static int
+nouveau_gem_object_vmap(struct drm_gem_object *gem, struct iosys_map *map)
+{
+	int ret = drm_gem_ttm_vmap(gem, map);
+
+	if (!ret) {
+		struct nouveau_bo *nvbo = nouveau_gem_object(gem);
+
+		nvbo->cpu_kmapped = true;
+		nvbo->kmap_persistent = true;
+	}
+	return ret;
+}
+
 const struct drm_gem_object_funcs nouveau_gem_object_funcs = {
 	.free = nouveau_gem_object_del,
 	.open = nouveau_gem_object_open,
@@ -222,7 +402,7 @@ const struct drm_gem_object_funcs nouveau_gem_object_funcs = {
 	.pin = nouveau_gem_prime_pin,
 	.unpin = nouveau_gem_prime_unpin,
 	.get_sg_table = nouveau_gem_prime_get_sg_table,
-	.vmap = drm_gem_ttm_vmap,
+	.vmap = nouveau_gem_object_vmap,
 	.vunmap = drm_gem_ttm_vunmap,
 	.mmap = drm_gem_ttm_mmap,
 	.vm_ops = &nouveau_ttm_vm_ops,
@@ -433,6 +613,9 @@ validate_fini_no_ticket(struct validate_op *op, struct nouveau_channel *chan,
 
 		if (unlikely(nvbo->validate_mapped)) {
 			ttm_bo_kunmap(&nvbo->kmap);
+			nouveau_bo_sync_for_device(nvbo);
+			nvbo->sync_pending = false;
+			nvbo->cpu_kmapped = nvbo->kmap_persistent;
 			nvbo->validate_mapped = false;
 		}
 
@@ -583,7 +766,10 @@ validate_list(struct nouveau_channel *chan,
 			return ret;
 		}
 
-		ret = nouveau_bo_validate(nvbo, true, false);
+		if (b->write_domains && !b->read_domains)
+			ret = nouveau_bo_validate_write_only(nvbo, true, false);
+		else
+			ret = nouveau_bo_validate(nvbo, true, false);
 		if (unlikely(ret)) {
 			if (ret != -ERESTARTSYS)
 				NV_PRINTK(err, cli, "fail ttm_validate\n");
@@ -701,6 +887,7 @@ nouveau_gem_pushbuf_reloc_apply(struct nouveau_cli *cli,
 				break;
 			}
 			nvbo->validate_mapped = true;
+			nvbo->cpu_kmapped = true;
 		}
 
 		if (r->flags & NOUVEAU_GEM_RELOC_LOW)
@@ -739,6 +926,75 @@ nouveau_gem_pushbuf_reloc_apply(struct nouveau_cli *cli,
 
 	return ret;
 }
+
+#ifdef NVIF_CHAN_DEBUG_DUMP
+static struct nouveau_bo *
+nouveau_gem_pushbuf_bo(struct validate_op *op, u32 pbbo_index)
+{
+	struct nouveau_bo *nvbo;
+
+	list_for_each_entry(nvbo, &op->list, entry)
+		if (nvbo->pbbo_index == pbbo_index)
+			return nvbo;
+	return NULL;
+}
+
+/*
+ * nv50cal E4: record whether a userspace pushbuffer contains a semaphore
+ * acquire.  E2b cannot read userspace GPU VAs at timeout, so the scan is
+ * done here, where the validated BO and its kmap are available.  Only a
+ * prefix is scanned; the acquire is normally at the start of the buffer.
+ */
+static void
+nouveau_gem_pushbuf_user_diag(struct nouveau_channel *chan,
+			      struct nouveau_bo *nvbo, u64 offset, u32 length)
+{
+	const u32 max_dw = 256;
+	u32 dwords = min_t(u32, length >> 2, max_dw);
+	u8 kind = NVIF_CHAN_USER_NONE;
+	u32 payload = 0, i;
+
+	if (!nvbo || !dwords)
+		return;
+
+	if (!nvbo->kmap.virtual) {
+		if (ttm_bo_kmap(&nvbo->bo, 0, PFN_UP(nvbo->bo.base.size),
+				&nvbo->kmap))
+			return;
+	}
+
+	for (i = 0; i < dwords; ) {
+		u32 h = nouveau_bo_rd32(nvbo, (offset >> 2) + i);
+		u32 op = (h >> 29) & 7, sub = (h >> 13) & 7;
+		u32 mthd = (h & 0xfff) << 2, cnt = (h >> 16) & 0x1fff, n;
+
+		if (op == 7 || op == 4) {
+			i++;
+			continue;
+		}
+		if (op != 1 && op != 3 && op != 5)
+			break;
+		n = (op == 5) ? 1 : cnt;
+		if (i + 1 + n > dwords)
+			break;
+		if (sub == 0 && mthd == 0x0010 && n >= 4) {
+			u32 d = nouveau_bo_rd32(nvbo, (offset >> 2) + i + 4);
+			u32 opc = d & 0xf;
+
+			payload = nouveau_bo_rd32(nvbo, (offset >> 2) + i + 3);
+			if (opc == 1 || opc == 4 || opc == 8)
+				kind = NVIF_CHAN_USER_ACQUIRE;
+			else if (opc == 2 && kind != NVIF_CHAN_USER_ACQUIRE)
+				kind = NVIF_CHAN_USER_RELEASE;
+			else if (kind == NVIF_CHAN_USER_NONE)
+				kind = NVIF_CHAN_USER_OTHER;
+		}
+		i += 1 + n;
+	}
+
+	nvif_chan_gpfifo_user_diag(&chan->chan, kind, payload);
+}
+#endif
 
 int
 nouveau_gem_ioctl_pushbuf(struct drm_device *dev, void *data,
@@ -865,6 +1121,11 @@ revalidate:
 			bool no_prefetch = push[i].length & NOUVEAU_GEM_PUSHBUF_NO_PREFETCH;
 
 			nvif_chan_gpfifo_push(&chan->chan, addr, length, no_prefetch);
+#ifdef NVIF_CHAN_DEBUG_DUMP
+			nouveau_gem_pushbuf_user_diag(chan,
+				nouveau_gem_pushbuf_bo(&op, push[i].bo_index),
+				push[i].offset, length);
+#endif
 		}
 
 		nvif_chan_gpfifo_post(&chan->chan);
@@ -907,6 +1168,7 @@ revalidate:
 						goto out;
 					}
 					nvbo->validate_mapped = true;
+					nvbo->cpu_kmapped = true;
 				}
 
 				nouveau_bo_wr32(nvbo, (push[i].offset +
@@ -993,17 +1255,27 @@ nouveau_gem_ioctl_cpu_prep(struct drm_device *dev, void *data,
 		return -ENOENT;
 	nvbo = nouveau_gem_object(gem);
 
-	lret = dma_resv_wait_timeout(nvbo->bo.base.resv,
-				     dma_resv_usage_rw(write), true,
-				     no_wait ? 0 : 30 * HZ);
-	if (!lret)
-		ret = -EBUSY;
-	else if (lret > 0)
-		ret = 0;
-	else
-		ret = lret;
+	/*
+	 * Reserve before waiting so that no new GPU write can be added between
+	 * the wait and the cache invalidate. The reservation lock protects the
+	 * backing pages from migration while nouveau_bo_sync_for_cpu() runs.
+	 */
+	ret = ttm_bo_reserve(&nvbo->bo, true, false, NULL);
+	if (!ret) {
+		lret = dma_resv_wait_timeout(nvbo->bo.base.resv,
+					     dma_resv_usage_rw(write), true,
+					     no_wait ? 0 : 30 * HZ);
+		if (lret > 0) {
+			nouveau_bo_sync_for_cpu(nvbo);
+			ret = 0;
+		} else if (!lret) {
+			ret = -EBUSY;
+		} else {
+			ret = lret;
+		}
+		ttm_bo_unreserve(&nvbo->bo);
+	}
 
-	nouveau_bo_sync_for_cpu(nvbo);
 	drm_gem_object_put(gem);
 
 	return ret;
@@ -1016,15 +1288,177 @@ nouveau_gem_ioctl_cpu_fini(struct drm_device *dev, void *data,
 	struct drm_nouveau_gem_cpu_fini *req = data;
 	struct drm_gem_object *gem;
 	struct nouveau_bo *nvbo;
+	int ret;
 
 	gem = drm_gem_object_lookup(file_priv, req->handle);
 	if (!gem)
 		return -ENOENT;
 	nvbo = nouveau_gem_object(gem);
 
-	nouveau_bo_sync_for_device(nvbo);
+	/* The sync uses fields the reservation protects */
+	ret = ttm_bo_reserve(&nvbo->bo, true, false, NULL);
+	if (!ret) {
+		nouveau_bo_sync_dirty(nvbo);
+		ttm_bo_unreserve(&nvbo->bo);
+	}
 	drm_gem_object_put(gem);
-	return 0;
+	return ret;
+}
+
+/* Convert UAPI range direction to Linux dma_data_direction.
+ *
+ * UAPI values: DMA_TO_DEVICE_RANGE=0, DMA_FROM_DEVICE_RANGE=1,
+ *              DMA_BIDIRECTIONAL_RANGE=2
+ * Linux enum : DMA_TO_DEVICE=1, DMA_FROM_DEVICE=2, DMA_BIDIRECTIONAL=0
+ *
+ * Returns the converted direction, or -EINVAL for unknown values.
+ */
+int
+nouveau_gem_range_direction_from_uapi(u32 uapi_direction)
+{
+	switch (uapi_direction) {
+	case DMA_TO_DEVICE_RANGE:
+		return DMA_TO_DEVICE;
+	case DMA_FROM_DEVICE_RANGE:
+		return DMA_FROM_DEVICE;
+	case DMA_BIDIRECTIONAL_RANGE:
+		return DMA_BIDIRECTIONAL;
+	default:
+		return -EINVAL;
+	}
+}
+
+int
+nouveau_gem_ioctl_pin(struct drm_device *dev, void *data,
+		      struct drm_file *file_priv)
+{
+	struct drm_nouveau_gem_pin *req = data;
+	struct nouveau_uvmm *uvmm = nouveau_cli_uvmm(nouveau_cli(file_priv));
+	struct drm_gem_object *gem;
+	struct nouveau_bo *nvbo;
+	int ret;
+
+	if (req->flags || req->atom_size || req->budget)
+		return -EINVAL;
+	gem = drm_gem_object_lookup(file_priv, req->handle);
+	if (!gem)
+		return -ENOENT;
+	nvbo = nouveau_gem_object(gem);
+	if (!uvmm || !nvbo->no_share ||
+	    drm_gpuvm_resv(&uvmm->base) != gem->resv) {
+		ret = -EOPNOTSUPP;
+		goto out_put;
+	}
+	ret = ttm_bo_reserve(&nvbo->bo, false, false, NULL);
+	if (ret)
+		goto out_put;
+	ret = nouveau_bo_user_pin_locked(nvbo);
+	if (!ret) {
+		req->atom_size = dma_get_cache_alignment();
+		req->budget = NOUVEAU_GEM_PIN_BUDGET;
+	}
+	ttm_bo_unreserve(&nvbo->bo);
+out_put:
+	drm_gem_object_put(gem);
+	return ret;
+}
+
+int
+nouveau_gem_ioctl_cpu_prep_range(struct drm_device *dev, void *data,
+				 struct drm_file *file_priv)
+{
+	struct drm_nouveau_gem_cpu_prep_range *req = data;
+	struct drm_gem_object *gem;
+	struct nouveau_bo *nvbo;
+	enum dma_data_direction direction;
+	int ret;
+
+	if (req->flags || req->pad)
+		return -EINVAL;
+
+	gem = drm_gem_object_lookup(file_priv, req->handle);
+	if (!gem)
+		return -ENOENT;
+	nvbo = nouveau_gem_object(gem);
+
+	/* Convert and validate direction: CPU_PREP means CPU will read
+	 * after GPU wrote, i.e. DMA_FROM_DEVICE (GPU→CPU).
+	 */
+	direction = nouveau_gem_range_direction_from_uapi(req->direction);
+	if (direction < 0 || direction != DMA_FROM_DEVICE) {
+		ret = -EINVAL;
+		goto out_put;
+	}
+
+	/* Range validation is also done inside nouveau_bo_sync_range_for_cpu,
+	 * but reject obviously invalid ranges early.
+	 */
+	if (req->size == 0 || req->offset >= nvbo->bo.base.size ||
+	    req->size > nvbo->bo.base.size - req->offset) {
+		ret = -EINVAL;
+		goto out_put;
+	}
+
+	/* Reserve the BO to protect against move/evict changing
+	 * dma_address/pages during the sync operation.
+	 */
+	ret = ttm_bo_reserve(&nvbo->bo, false, false, NULL);
+	if (ret != 0)
+		goto out_put;
+
+	ret = nouveau_bo_sync_range_for_cpu(nvbo, req->offset, req->size,
+					    direction);
+
+	ttm_bo_unreserve(&nvbo->bo);
+out_put:
+	drm_gem_object_put(gem);
+	return ret;
+}
+
+int
+nouveau_gem_ioctl_cpu_fini_range(struct drm_device *dev, void *data,
+				 struct drm_file *file_priv)
+{
+	struct drm_nouveau_gem_cpu_fini_range *req = data;
+	struct drm_gem_object *gem;
+	struct nouveau_bo *nvbo;
+	enum dma_data_direction direction;
+	int ret;
+
+	if (req->flags || req->pad)
+		return -EINVAL;
+
+	gem = drm_gem_object_lookup(file_priv, req->handle);
+	if (!gem)
+		return -ENOENT;
+	nvbo = nouveau_gem_object(gem);
+
+	/* Convert and validate direction: CPU_FINI means CPU wrote and
+	 * GPU will read, i.e. DMA_TO_DEVICE (CPU→GPU).
+	 */
+	direction = nouveau_gem_range_direction_from_uapi(req->direction);
+	if (direction < 0 || direction != DMA_TO_DEVICE) {
+		ret = -EINVAL;
+		goto out_put;
+	}
+
+	if (req->size == 0 || req->offset >= nvbo->bo.base.size ||
+	    req->size > nvbo->bo.base.size - req->offset) {
+		ret = -EINVAL;
+		goto out_put;
+	}
+
+	ret = ttm_bo_reserve(&nvbo->bo, false, false, NULL);
+	if (ret != 0)
+		goto out_put;
+
+	ret = nouveau_bo_sync_range_for_device(nvbo, req->offset, req->size,
+					       direction);
+
+	ttm_bo_unreserve(&nvbo->bo);
+out_put:
+	drm_gem_object_put(gem);
+	return ret;
 }
 
 int
@@ -1043,4 +1477,3 @@ nouveau_gem_ioctl_info(struct drm_device *dev, void *data,
 	drm_gem_object_put(gem);
 	return ret;
 }
-

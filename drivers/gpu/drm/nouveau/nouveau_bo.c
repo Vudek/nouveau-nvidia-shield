@@ -28,6 +28,10 @@
  */
 
 #include <linux/dma-mapping.h>
+#include <linux/atomic.h>
+#include <linux/dma-direct.h>
+#include <linux/minmax.h>
+#include <linux/mm.h>
 #include <drm/ttm/ttm_tt.h>
 
 #include "nouveau_drv.h"
@@ -674,6 +678,10 @@ nouveau_bo_map(struct nouveau_bo *nvbo)
 		return ret;
 
 	ret = ttm_bo_kmap(&nvbo->bo, 0, PFN_UP(nvbo->bo.base.size), &nvbo->kmap);
+	if (!ret) {
+		nvbo->kmap_persistent = true;
+		nvbo->cpu_kmapped = true;
+	}
 
 	ttm_bo_unreserve(&nvbo->bo);
 	return ret;
@@ -684,16 +692,22 @@ nouveau_bo_unmap(struct nouveau_bo *nvbo)
 {
 	if (!nvbo)
 		return;
+	if (!nvbo->kmap.virtual)
+		return;
 
 	ttm_bo_kunmap(&nvbo->kmap);
+	nvbo->kmap_persistent = false;
+	nvbo->cpu_kmapped = false;
 }
 
-void
-nouveau_bo_sync_for_device(struct nouveau_bo *nvbo)
+/* Clean the CPU's caches over pages first to last of the BO, for the GPU */
+static void
+nouveau_bo_sync_pages_for_device(struct nouveau_bo *nvbo, unsigned long first,
+				 unsigned long last)
 {
 	struct nouveau_drm *drm = nouveau_bdev(nvbo->bo.bdev);
 	struct ttm_tt *ttm_dma = (struct ttm_tt *)nvbo->bo.ttm;
-	int i, j;
+	unsigned long i, j;
 
 	if (!ttm_dma || !ttm_dma->dma_address)
 		return;
@@ -702,16 +716,20 @@ nouveau_bo_sync_for_device(struct nouveau_bo *nvbo)
 		return;
 	}
 
-	/* Don't waste time looping if the object is coherent */
-	if (nvbo->force_coherent)
+	/* Don't waste time looping if the object or device needs no sync */
+	if (nvbo->force_coherent || !dma_dev_need_sync(drm->dev->dev))
 		return;
 
-	i = 0;
-	while (i < ttm_dma->num_pages) {
+	if (first >= ttm_dma->num_pages)
+		return;
+	last = min_t(unsigned long, last, ttm_dma->num_pages - 1);
+
+	i = first;
+	while (i <= last) {
 		struct page *p = ttm_dma->pages[i];
 		size_t num_pages = 1;
 
-		for (j = i + 1; j < ttm_dma->num_pages; ++j) {
+		for (j = i + 1; j <= last; ++j) {
 			if (++p != ttm_dma->pages[j])
 				break;
 
@@ -722,6 +740,93 @@ nouveau_bo_sync_for_device(struct nouveau_bo *nvbo)
 					   num_pages * PAGE_SIZE, DMA_TO_DEVICE);
 		i += num_pages;
 	}
+}
+
+void
+nouveau_bo_sync_for_device(struct nouveau_bo *nvbo)
+{
+	/* Not if the CPU can't have written to it since it was last synced
+	 * (nouveau_bo_sync_dirty()): no kernel mapping lasts, and its pages
+	 * are the ones synced then. Textures and render targets the GPU fills
+	 * are like that, and so are buffers the CPU filled once; cleaning all
+	 * of them on every pushbuf can take most of a frame.
+	 */
+	if (!nvbo->cpu_kmapped && !nvbo->sync_pending)
+		return;
+
+	nouveau_bo_sync_pages_for_device(nvbo, 0, ULONG_MAX);
+}
+
+/*
+ * Before the GPU uses it, with the BO reserved. If userspace may have
+ * written to it, revoke its mappings first: writes after this fault them in
+ * again (nouveau_ttm_fault()), which marks the pages again, and writes
+ * before it are in the caches the sync then cleans, over the pages the
+ * faults mapped.
+ */
+void
+nouveau_bo_sync_dirty(struct nouveau_bo *nvbo)
+{
+	if (nvbo->cpu_dirty) {
+		struct drm_vma_offset_node *node = &nvbo->bo.base.vma_node;
+		struct address_space *mapping = nvbo->bo.bdev->dev_mapping;
+		unsigned long pages = drm_vma_node_size(node);
+		unsigned long first = nvbo->dirty_first;
+		unsigned long last = nvbo->dirty_last;
+
+		if (drm_mm_node_allocated(&node->vm_node) && pages) {
+			unsigned long node_start = drm_vma_node_start(node);
+			bool full = true;
+
+			if (first <= last && first < pages) {
+				last = min_t(unsigned long, last, pages - 1);
+				if (likely(first <= ULONG_MAX - node_start)) {
+					unsigned long start = node_start + first;
+					unsigned long nr = last - first + 1;
+
+					if (likely(nr - 1 <= ULONG_MAX - start)) {
+						unmap_mapping_pages(mapping, start,
+								    nr, true);
+						full = false;
+					}
+				}
+			}
+			if (full)
+				unmap_mapping_pages(mapping, node_start,
+						    pages, true);
+		}
+		nvbo->cpu_dirty = false;
+		/* Otherwise all of it is synced below */
+		if (!nvbo->cpu_kmapped && !nvbo->sync_pending)
+			nouveau_bo_sync_pages_for_device(nvbo,
+							 nvbo->dirty_first,
+							 nvbo->dirty_last);
+	}
+
+	nouveau_bo_sync_for_device(nvbo);
+	nvbo->sync_pending = false;
+}
+
+/*
+ * Before a GPU operation that only writes the BO, the GPU does not consume
+ * the BO's old contents. Still clean dirty CPU cache lines first so a later
+ * CPU_PREP cache invalidation cannot discard them, but keep the userspace
+ * mapping and cpu_dirty range intact: existing pages stay faulted, and any
+ * future CPU writes remain covered by the same dirty range. A later GPU read
+ * validation still takes the full sync_dirty() path.
+ */
+static void
+nouveau_bo_sync_dirty_write_only(struct nouveau_bo *nvbo)
+{
+	if (nvbo->cpu_dirty) {
+		if (!nvbo->cpu_kmapped && !nvbo->sync_pending)
+			nouveau_bo_sync_pages_for_device(nvbo,
+							 nvbo->dirty_first,
+							 nvbo->dirty_last);
+	}
+
+	nouveau_bo_sync_for_device(nvbo);
+	nvbo->sync_pending = false;
 }
 
 void
@@ -739,7 +844,7 @@ nouveau_bo_sync_for_cpu(struct nouveau_bo *nvbo)
 	}
 
 	/* Don't waste time looping if the object is coherent */
-	if (nvbo->force_coherent)
+	if (nvbo->force_coherent || !dma_dev_need_sync(drm->dev->dev))
 		return;
 
 	i = 0;
@@ -758,6 +863,198 @@ nouveau_bo_sync_for_cpu(struct nouveau_bo *nvbo)
 					num_pages * PAGE_SIZE, DMA_FROM_DEVICE);
 		i += num_pages;
 	}
+}
+
+static int
+nouveau_bo_range_validate_locked(struct nouveau_bo *nvbo, u64 offset, u64 size,
+				 bool require_pin)
+{
+	struct nouveau_drm *drm = nouveau_bdev(nvbo->bo.bdev);
+	struct device *dev = drm->dev->dev;
+	struct ttm_tt *tt = nvbo->bo.ttm;
+	u64 bo_size = nvbo->bo.base.size;
+	unsigned long atom = dma_get_cache_alignment();
+	u64 end;
+	u64 pos;
+
+	dma_resv_assert_held(nvbo->bo.base.resv);
+	if (!size || offset >= bo_size || size > bo_size - offset)
+		return -EINVAL;
+	if (!is_power_of_2(atom) || atom > PAGE_SIZE || PAGE_SIZE % atom)
+		return -EOPNOTSUPP;
+	if (!IS_ALIGNED(offset, atom) || !IS_ALIGNED(size, atom))
+		return -EINVAL;
+	if (!IS_ENABLED(CONFIG_ARM) || drm->client.device.info.chipset != 0xea ||
+	    drm->client.device.info.platform != NV_DEVICE_INFO_V0_SOC ||
+	    get_dma_ops(dev) || dev_is_dma_coherent(dev) ||
+	    nvbo->bo.bdev->pool.dev != dev ||
+	    (nvbo->bo.bdev->pool.alloc_flags & TTM_ALLOCATION_POOL_USE_DMA_ALLOC))
+		return -EOPNOTSUPP;
+	if (!nvbo->no_share || nvbo->bo.base.import_attach ||
+	    nvbo->force_coherent ||
+	    (require_pin && (!nvbo->user_pin || !nvbo->bo.pin_count)) ||
+	    !nvbo->bo.resource || nvbo->bo.resource->mem_type != TTM_PL_TT ||
+	    !tt || !tt->pages || !tt->dma_address || !ttm_tt_is_populated(tt) ||
+	    ttm_tt_is_swapped(tt) || tt->restore || tt->sg ||
+	    tt->caching != ttm_cached ||
+	    (tt->page_flags & (TTM_TT_FLAG_EXTERNAL | TTM_TT_FLAG_EXTERNAL_MAPPABLE)))
+		return -EOPNOTSUPP;
+	if (!dma_resv_test_signaled(nvbo->bo.base.resv, DMA_RESV_USAGE_KERNEL))
+		return -EBUSY;
+
+	end = offset + size;
+	if (((end - 1) >> PAGE_SHIFT) >= tt->num_pages)
+		return -EINVAL;
+
+	/* Pinned private GART backing was fully validated under this reservation
+	 * before user_pin was set and cannot move or be swapped while pinned.
+	 * Keep all O(1) checks above and the per-page DMA sync pass below.
+	 */
+	if (require_pin && nvbo->user_pin && nvbo->bo.pin_count)
+		return 0;
+
+	for (pos = offset; pos < end;) {
+		struct page *page = tt->pages[pos >> PAGE_SHIFT];
+		dma_addr_t addr = tt->dma_address[pos >> PAGE_SHIFT];
+		phys_addr_t phys;
+		u64 page_offset = pos % PAGE_SIZE;
+		u64 len = min_t(u64, PAGE_SIZE - page_offset, end - pos);
+
+		if (!page || dma_mapping_error(dev, addr) ||
+		    addr > (dma_addr_t)~0 - PAGE_SIZE)
+			return -EINVAL;
+		phys = page_to_phys(page);
+		if (phys > (phys_addr_t)~0 - PAGE_SIZE ||
+		    dma_to_phys(dev, addr) != phys ||
+		    dma_to_phys(dev, addr + PAGE_SIZE - 1) != phys + PAGE_SIZE - 1 ||
+		    !dma_need_sync(dev, addr))
+			return -EOPNOTSUPP;
+		pos += len;
+	}
+
+	return 0;
+}
+
+/* Global, deliberately conservative limit across all Nouveau clients/devices.
+ * The reservation lock serializes each BO; cmpxchg serializes the budget.
+ * A charge lives until the last GEM reference AND all fences have retired.
+ */
+static atomic_long_t nouveau_user_pin_bytes = ATOMIC_LONG_INIT(0);
+
+int
+nouveau_bo_user_pin_locked(struct nouveau_bo *nvbo)
+{
+	u64 size = nvbo->bo.base.size;
+	long used;
+	int ret;
+
+	dma_resv_assert_held(nvbo->bo.base.resv);
+	if (nvbo->user_pin)
+		return -EALREADY;
+	/* Do not borrow another kernel pin or take its accounting on release. */
+	if (nvbo->bo.pin_count)
+		return -EBUSY;
+	if (size > NOUVEAU_GEM_PIN_BUDGET)
+		return -ENOSPC;
+	ret = nouveau_bo_range_validate_locked(nvbo, 0, size, false);
+	if (ret)
+		return ret;
+
+	used = atomic_long_read(&nouveau_user_pin_bytes);
+	for (;;) {
+		long observed;
+
+		if (size > NOUVEAU_GEM_PIN_BUDGET - used)
+			return -ENOSPC;
+		observed = atomic_long_cmpxchg(&nouveau_user_pin_bytes, used,
+					     used + (long)size);
+		if (observed == used)
+			break;
+		used = observed;
+	}
+
+	ret = nouveau_bo_pin_locked(nvbo, NOUVEAU_GEM_DOMAIN_GART, false);
+	if (ret)
+		goto out_charge;
+	/* Validate again after the TTM helper; no cache operation has happened. */
+	ret = nouveau_bo_range_validate_locked(nvbo, 0, size, false);
+	if (ret) {
+		nouveau_bo_unpin_locked(nvbo);
+		goto out_charge;
+	}
+	nvbo->user_pin = true;
+	return 0;
+
+out_charge:
+	atomic_long_sub((long)size, &nouveau_user_pin_bytes);
+	return ret;
+}
+
+void
+nouveau_bo_user_pin_release_locked(struct nouveau_bo *nvbo)
+{
+	dma_resv_assert_held(nvbo->bo.base.resv);
+	if (!nvbo->user_pin)
+		return;
+	/* Only final GEM destruction may call this. No future host/GPU access;
+	 * releasing early on GEM_CLOSE would break live mappings/VM_BIND refs.
+	 */
+	if (WARN_ON(!dma_resv_test_signaled(nvbo->bo.base.resv,
+					 DMA_RESV_USAGE_BOOKKEEP)))
+		return;
+	nouveau_bo_unpin_locked(nvbo);
+	nvbo->user_pin = false;
+	atomic_long_sub((long)nvbo->bo.base.size, &nouveau_user_pin_bytes);
+}
+
+static int
+nouveau_bo_sync_range(struct nouveau_bo *nvbo, u64 offset, u64 size,
+		      bool for_cpu)
+{
+	struct device *dev = nouveau_bdev(nvbo->bo.bdev)->dev->dev;
+	struct ttm_tt *tt = nvbo->bo.ttm;
+	u64 end;
+	u64 pos;
+	int ret;
+
+	ret = nouveau_bo_range_validate_locked(nvbo, offset, size, true);
+	if (ret)
+		return ret;
+	end = offset + size;
+	for (pos = offset; pos < end;) {
+		dma_addr_t addr = tt->dma_address[pos >> PAGE_SHIFT];
+		size_t page_offset = pos % PAGE_SIZE;
+		size_t len = min_t(u64, PAGE_SIZE - page_offset, end - pos);
+
+		if (for_cpu)
+			dma_sync_single_range_for_cpu(dev, addr, page_offset, len,
+						      DMA_BIDIRECTIONAL);
+		else
+			dma_sync_single_range_for_device(dev, addr, page_offset, len,
+							 DMA_BIDIRECTIONAL);
+		pos += len;
+	}
+	return 0;
+}
+
+int
+nouveau_bo_sync_range_for_device(struct nouveau_bo *nvbo,
+				 u64 offset, u64 size,
+				 enum dma_data_direction direction)
+{
+	if (direction != DMA_TO_DEVICE)
+		return -EINVAL;
+	return nouveau_bo_sync_range(nvbo, offset, size, false);
+}
+
+int
+nouveau_bo_sync_range_for_cpu(struct nouveau_bo *nvbo,
+			      u64 offset, u64 size,
+			      enum dma_data_direction direction)
+{
+	if (direction != DMA_FROM_DEVICE)
+		return -EINVAL;
+	return nouveau_bo_sync_range(nvbo, offset, size, true);
 }
 
 void nouveau_bo_add_io_reserve_lru(struct ttm_buffer_object *bo)
@@ -791,7 +1088,23 @@ nouveau_bo_validate(struct nouveau_bo *nvbo, bool interruptible,
 	if (ret)
 		return ret;
 
-	nouveau_bo_sync_for_device(nvbo);
+	nouveau_bo_sync_dirty(nvbo);
+
+	return 0;
+}
+
+int
+nouveau_bo_validate_write_only(struct nouveau_bo *nvbo, bool interruptible,
+			       bool no_wait_gpu)
+{
+	struct ttm_operation_ctx ctx = { interruptible, no_wait_gpu };
+	int ret;
+
+	ret = ttm_bo_validate(&nvbo->bo, &nvbo->placement, &ctx);
+	if (ret)
+		return ret;
+
+	nouveau_bo_sync_dirty_write_only(nvbo);
 
 	return 0;
 }
@@ -1153,6 +1466,9 @@ nouveau_bo_move(struct ttm_buffer_object *bo, bool evict,
 	struct nouveau_drm_tile *new_tile = NULL;
 	int ret = 0;
 
+	/* The pages may be new, zeroed or copied by the CPU */
+	nvbo->sync_pending = true;
+
 	if (new_reg->mem_type == TTM_PL_TT) {
 		ret = nouveau_ttm_tt_bind(bo->bdev, bo->ttm, new_reg);
 		if (ret)
@@ -1422,6 +1738,7 @@ nouveau_ttm_tt_populate(struct ttm_device *bdev,
 	struct ttm_tt *ttm_dma = (void *)ttm;
 	struct nouveau_drm *drm;
 	bool slave = !!(ttm->page_flags & TTM_TT_FLAG_EXTERNAL);
+	int ret;
 
 	if (ttm_tt_is_populated(ttm))
 		return 0;
@@ -1434,7 +1751,11 @@ nouveau_ttm_tt_populate(struct ttm_device *bdev,
 
 	drm = nouveau_bdev(bdev);
 
-	return ttm_pool_alloc(&drm->ttm.bdev.pool, ttm, ctx);
+	ret = ttm_pool_alloc(&drm->ttm.bdev.pool, ttm, ctx);
+	/* AGP's TTs aren't nouveau_sgdma_be */
+	if (!ret && !drm->agp.bridge)
+		nouveau_sgdma_populated(ttm);
+	return ret;
 }
 
 static void
