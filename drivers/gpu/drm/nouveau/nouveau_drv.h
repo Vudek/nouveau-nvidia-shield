@@ -311,6 +311,11 @@ struct nouveau_drm {
 
 	/* Set if the driver itself removes the GPU supply, or NULL. */
 	struct device *rpm_dev;
+	/* The GPU state could not be restored. */
+	bool lost;
+	/* Runtime PM is disabled, and the GPU may have no power. */
+	bool sleeps_off;
+	struct work_struct lost_work;
 
 	struct nouveau_svm *svm;
 
