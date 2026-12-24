@@ -1046,7 +1046,9 @@ nouveau_do_suspend(struct nouveau_drm *drm, bool runtime)
 	}
 
 	NV_DEBUG(drm, "suspending object tree...\n");
+	mutex_lock(&drm->client_mutex);
 	ret = nvif_client_suspend(&drm->_client, runtime);
+	mutex_unlock(&drm->client_mutex);
 	if (ret)
 		goto fail_client;
 
@@ -1071,7 +1073,9 @@ nouveau_do_resume(struct nouveau_drm *drm, bool runtime)
 	int ret = 0;
 
 	NV_DEBUG(drm, "resuming object tree...\n");
+	mutex_lock(&drm->client_mutex);
 	ret = nvif_client_resume(&drm->_client);
+	mutex_unlock(&drm->client_mutex);
 	if (ret) {
 		NV_ERROR(drm, "Client resume failed with error: %d\n", ret);
 		return ret;
