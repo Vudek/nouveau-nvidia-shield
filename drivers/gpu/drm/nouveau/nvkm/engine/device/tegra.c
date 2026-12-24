@@ -374,6 +374,10 @@ nvkm_device_tegra_new(const struct nvkm_device_tegra_func *func,
 		goto free;
 	}
 
+	/* The memory controller must stop GPU requests before power goes. */
+	tdev->can_power_off = func->loses_context_in_lp0 && !pdev->dev.pm_domain &&
+			      tdev->rst_mc && tdev->vdd;
+
 	tdev->clk = devm_clk_get(&pdev->dev, "gpu");
 	if (IS_ERR(tdev->clk)) {
 		ret = PTR_ERR(tdev->clk);

@@ -309,6 +309,9 @@ struct nouveau_drm {
 
 	struct dev_pm_domain vga_pm_domain;
 
+	/* Set if the driver itself removes the GPU supply, or NULL. */
+	struct device *rpm_dev;
+
 	struct nouveau_svm *svm;
 
 	struct nouveau_dmem *dmem;

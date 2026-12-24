@@ -32,6 +32,8 @@ struct nvkm_device_tegra {
 		unsigned long pgshift;
 	} iommu;
 
+	/* The driver can remove the supply while the system runs. */
+	bool can_power_off;
 	/* The client tree is suspended until the system resumes. */
 	bool suspended;
 	/* No client needs the GPU, so this sleep may remove its supply. */

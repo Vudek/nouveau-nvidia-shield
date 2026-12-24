@@ -750,6 +750,8 @@ nouveau_drm_device_new(const struct drm_driver *drm_driver, struct device *paren
 		return ERR_PTR(-ENOMEM);
 
 	drm->nvkm = device;
+	if (device->func->tegra && device->func->tegra(device)->can_power_off)
+		drm->rpm_dev = parent;
 
 	drm->dev = drm_dev_alloc(drm_driver, parent);
 	if (IS_ERR(drm->dev)) {

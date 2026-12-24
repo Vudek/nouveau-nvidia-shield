@@ -27,6 +27,7 @@
 #include <linux/ktime.h>
 #include <linux/hrtimer.h>
 #include <linux/sched/signal.h>
+#include <linux/pm_runtime.h>
 #include <trace/events/dma_fence.h>
 
 #include <nvif/if0020.h>
@@ -45,24 +46,30 @@ nouveau_fctx(struct nouveau_fence *fence)
 			    lock);
 }
 
-static bool
+/* A pending fence keeps the GPU powered. */
+static void
+nouveau_fence_rpm_put(struct nouveau_fence_chan *fctx)
+{
+	if (fctx->rpm_dev)
+		pm_runtime_put_autosuspend(fctx->rpm_dev);
+}
+
+static void
 nouveau_fence_signal(struct nouveau_fence *fence)
 {
-	bool drop = false;
+	struct nouveau_fence_chan *fctx = nouveau_fctx(fence);
 
 	dma_fence_signal_locked(&fence->base);
 	list_del(&fence->head);
 	rcu_assign_pointer(fence->channel, NULL);
 
 	if (test_bit(DMA_FENCE_FLAG_USER_BITS, &fence->base.flags)) {
-		struct nouveau_fence_chan *fctx = nouveau_fctx(fence);
-
 		if (!--fctx->notify_ref)
-			drop = true;
+			nvif_event_block(&fctx->event);
 	}
 
+	nouveau_fence_rpm_put(fctx);
 	dma_fence_put(&fence->base);
-	return drop;
 }
 
 static struct nouveau_fence *
@@ -86,8 +93,7 @@ nouveau_fence_context_kill(struct nouveau_fence_chan *fctx, int error)
 		if (error && !dma_fence_is_signaled_locked(&fence->base))
 			dma_fence_set_error(&fence->base, error);
 
-		if (nouveau_fence_signal(fence))
-			nvif_event_block(&fctx->event);
+		nouveau_fence_signal(fence);
 	}
 	fctx->killed = 1;
 	spin_unlock_irqrestore(&fctx->lock, flags);
@@ -141,19 +147,32 @@ static void
 nouveau_fence_update(struct nouveau_channel *chan, struct nouveau_fence_chan *fctx)
 {
 	struct nouveau_fence *fence, *tmp;
-	bool drop = false;
 	u32 seq = fctx->read(chan);
 
 	list_for_each_entry_safe(fence, tmp, &fctx->pending, head) {
 		if ((int)(seq - fence->base.seqno) < 0)
 			break;
 
-		if (nouveau_fence_signal(fence))
-			drop = true;
+		nouveau_fence_signal(fence);
 	}
+}
 
-	if (drop)
-		nvif_event_block(&fctx->event);
+/*
+ * A waiter can see that a fence is done before the worker takes it off the
+ * list. Suspend may stop the interrupt first, so do not rely on the worker.
+ */
+void
+nouveau_fence_context_idle(struct nouveau_channel *chan)
+{
+	struct nouveau_fence_chan *fctx = chan->fence;
+	unsigned long flags;
+
+	if (!fctx->rpm_dev)
+		return;
+
+	spin_lock_irqsave(&fctx->lock, flags);
+	nouveau_fence_update(chan, fctx);
+	spin_unlock_irqrestore(&fctx->lock, flags);
 }
 
 static void
@@ -226,7 +245,8 @@ nouveau_fence_context_new(struct nouveau_channel *chan, struct nouveau_fence_cha
 			      nouveau_fence_wait_uevent_handler, false,
 			      args, __struct_size(args), &fctx->event);
 
-	WARN_ON(ret);
+	if (!WARN_ON(ret))
+		fctx->rpm_dev = drm->rpm_dev;
 }
 
 int
@@ -319,7 +339,13 @@ nouveau_fence_emit(struct nouveau_fence *fence)
 
 		nouveau_fence_update(chan, fctx);
 		list_add_tail(&fence->head, &fctx->pending);
+		if (fctx->rpm_dev)
+			pm_runtime_get_noresume(fctx->rpm_dev);
 		spin_unlock_irq(&fctx->lock);
+
+		/* Drop the reference in time even if nobody waits. */
+		if (fctx->rpm_dev)
+			dma_fence_enable_sw_signaling(&fence->base);
 	}
 
 	return ret;
@@ -622,10 +648,14 @@ static bool nouveau_fence_enable_signaling(struct dma_fence *f)
 		nvif_event_allow(&fctx->event);
 
 	ret = nouveau_fence_no_signaling(f);
-	if (ret)
+	if (ret) {
 		set_bit(DMA_FENCE_FLAG_USER_BITS, &fence->base.flags);
-	else if (!--fctx->notify_ref)
-		nvif_event_block(&fctx->event);
+	} else {
+		if (!--fctx->notify_ref)
+			nvif_event_block(&fctx->event);
+		/* The fence has just left the pending list. */
+		nouveau_fence_rpm_put(fctx);
+	}
 
 	return ret;
 }
