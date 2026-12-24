@@ -1,0 +1,25 @@
+# Build artifacts
+*.o
+*.a
+*.ko
+*.mod
+*.mod.c
+*.cmd
+*.symvers
+*.order
+*.d
+*.s
+*.i
+*.lst
+*.tmp
+*.log
+*.orig
+*.orig-*
+*.rej
+*.swp
+*.swo
+*~
+.DS_Store
+.idea/
+.vscode/
+__pycache__/
