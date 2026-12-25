@@ -15,6 +15,9 @@ applied to a mainline kernel checkout at the corresponding locations.
 - Fence, channel wait and event wakeup improvements.
 - GEM/VM validation and legacy pushbuffer submission fixes.
 - PMU, devfreq and clock fixes for the Tegra124 GK20A GPU.
+- Backported Linux 7.3.1 fixes for HDMI SCDC handling, autosuspend teardown,
+  RCU-free scheduling, BO pin error handling, pstate/reclock validation and
+  UVMM UAF.
 - UAPI additions used by the accompanying userspace driver changes.
 
 ## Integration
