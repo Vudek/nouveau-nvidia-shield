@@ -227,7 +227,7 @@ static int nouveau_platform_suspend(struct device *dev)
 {
 	struct nvkm_device_tegra *tdev = nouveau_platform_tegra(dev);
 	struct nouveau_drm *drm = dev_get_drvdata(dev);
-	bool off = nouveau_platform_loses_context(dev);
+	bool off = tdev->can_power_off || nouveau_platform_loses_context(dev);
 	int ret;
 
 	/* Nothing uses an idle GPU until user space runs again. */
