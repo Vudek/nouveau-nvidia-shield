@@ -42,7 +42,8 @@ void nvkm_ltc_invalidate(struct nvkm_ltc *);
 void nvkm_ltc_flush(struct nvkm_ltc *);
 int nvkm_ltc_drain(struct nvkm_ltc *);
 
-extern bool nvkm_gk20a_comp;
+extern int nouveau_tegra_l2cache;
+extern bool nvkm_gk20a_comp; /* tags are ready to use */
 
 int gf100_ltc_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_ltc **);
 int gk104_ltc_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_ltc **);

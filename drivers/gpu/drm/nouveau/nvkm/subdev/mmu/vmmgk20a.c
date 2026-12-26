@@ -36,7 +36,8 @@ gk20a_vmm_aper(enum nvkm_memory_target target)
 
 /*
  * Compression only works through the video memory aperture. It reaches system
- * memory too, and it's the one that GM20B and GP10B use for all of it.
+ * memory too, and it's the one that GM20B and GP10B use for all of it. The LTC
+ * is set up before the first mapping, so all of them use the same aperture.
  */
 static int
 gk20a_vmm_aper_comp(enum nvkm_memory_target target)

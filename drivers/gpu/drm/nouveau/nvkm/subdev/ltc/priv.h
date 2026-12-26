@@ -12,6 +12,7 @@ struct nvkm_ltc_func {
 	void (*dtor)(struct nvkm_ltc *);
 	int  (*oneinit)(struct nvkm_ltc *);
 	void (*init)(struct nvkm_ltc *);
+	void (*fini)(struct nvkm_ltc *);
 	void (*intr)(struct nvkm_ltc *);
 
 	void (*cbc_clear)(struct nvkm_ltc *, u32 start, u32 limit);

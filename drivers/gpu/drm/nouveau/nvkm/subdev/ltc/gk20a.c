@@ -15,10 +15,12 @@
 #include <linux/sysfs.h>
 
 bool nvkm_gk20a_comp;
-MODULE_PARM_DESC(tegra_comp, "Compress render targets on GK20A, experimental (default: false)");
-module_param_named(tegra_comp, nvkm_gk20a_comp, bool, 0400);
 
-/* One tag line covers 128 KiB, so this is enough for 1 GiB of buffers */
+static bool gk20a_ltc_comp;
+MODULE_PARM_DESC(tegra_comp, "Compress render targets on GK20A, experimental (default: false)");
+module_param_named(tegra_comp, gk20a_ltc_comp, bool, 0400);
+
+/* One covers 128 KiB, and line 0 is unused, so this is enough for 1023.9 MiB */
 #define GK20A_LTC_TAGS		8192
 
 /*
@@ -33,6 +35,7 @@ module_param_named(tegra_comp, nvkm_gk20a_comp, bool, 0400);
 /* Keeps the tags from being freed while the check reads them */
 static DEFINE_MUTEX(gk20a_ltc_check_mutex);
 static struct nvkm_ltc *gk20a_ltc_checked;
+static const char *gk20a_ltc_no_tags = "off";
 
 static int
 gk20a_ltc_check_get(char *buf, const struct kernel_param *kp)
@@ -45,7 +48,7 @@ gk20a_ltc_check_get(char *buf, const struct kernel_param *kp)
 
 	ltc = gk20a_ltc_checked;
 	if (!ltc)
-		return sysfs_emit(buf, "off\n");
+		return sysfs_emit(buf, "%s\n", gk20a_ltc_no_tags);
 
 	size = ltc->tag_size - 2 * GK20A_LTC_GUARD;
 	low = ltc->tag_cpu;
@@ -79,12 +82,9 @@ gk20a_ltc_oneinit(struct nvkm_ltc *ltc)
 	u64 base;
 	int ret;
 
-	/* nouveau.config can turn it off, and it manages the tags */
-	if (!fb)
-		return -ENODEV;
-
+	/* Compression happens in the L2, so it's no use without that. */
 	ret = gf100_ltc_oneinit(ltc);
-	if (ret || !nvkm_gk20a_comp)
+	if (ret || !fb || !gk20a_ltc_comp || !nouveau_tegra_l2cache)
 		return ret;
 
 	/* The unit of the base address register */
@@ -96,6 +96,7 @@ gk20a_ltc_oneinit(struct nvkm_ltc *ltc)
 					  GFP_KERNEL);
 	if (!ltc->tag_cpu) {
 		nvkm_warn(&ltc->subdev, "no memory for compression tags\n");
+		gk20a_ltc_no_tags = "off, no memory for the tags";
 		return 0;
 	}
 	ltc->tag_size = size;
@@ -112,13 +113,16 @@ gk20a_ltc_oneinit(struct nvkm_ltc *ltc)
 
 	/* NVIDIA's driver doesn't use tag line 0 either */
 	nvkm_mm_fini(&fb->tags.mm);
-	return nvkm_mm_init(&fb->tags.mm, 0, 1, ltc->num_tags - 1, 1);
+	ret = nvkm_mm_init(&fb->tags.mm, 0, 1, ltc->num_tags - 1, 1);
+	nvkm_gk20a_comp = !ret;
+	return ret;
 }
 
 static void
 gk20a_ltc_dtor(struct nvkm_ltc *ltc)
 {
 	if (ltc->tag_cpu) {
+		nvkm_gk20a_comp = false;
 		scoped_guard(mutex, &gk20a_ltc_check_mutex)
 			gk20a_ltc_checked = NULL;
 
@@ -127,6 +131,7 @@ gk20a_ltc_dtor(struct nvkm_ltc *ltc)
 	}
 }
 
+#define GK20A_LTC_CBC_CLEAN		0x00000001
 #define GK20A_LTC_CBC_INVALIDATE	0x00000002
 #define GK20A_LTC_CBC_CLEAR		0x00000004
 
@@ -152,6 +157,7 @@ gk20a_ltc_cbc_wait_op(struct nvkm_ltc *ltc, u32 op)
 			const u32 addr = 0x1410c8 + c * 0x2000 + s * 0x400;
 
 			if (nvkm_msec(device, 2000,
+				      _warn = false;
 				      if (!(nvkm_rd32(device, addr) & op))
 					      break;
 				      usleep_range(1, 2);
@@ -186,6 +192,27 @@ gk20a_ltc_init(struct nvkm_ltc *ltc)
 	gk20a_ltc_cbc_wait_op(ltc, GK20A_LTC_CBC_INVALIDATE);
 }
 
+/*
+ * The GPU can lose power now, and gk20a_ltc_init() drops cached tags. Write back
+ * the L2 first, since that can change tags. Then the tags, and what they left in
+ * the L2.
+ */
+static void
+gk20a_ltc_fini(struct nvkm_ltc *ltc)
+{
+	int ret;
+
+	if (!ltc->num_tags)
+		return;
+
+	guard(mutex)(&ltc->mutex);
+	ret = nvkm_ltc_drain(ltc);
+	gk20a_ltc_cbc_start(ltc, GK20A_LTC_CBC_CLEAN, 0, ltc->num_tags - 1);
+	gk20a_ltc_cbc_wait_op(ltc, GK20A_LTC_CBC_CLEAN);
+	if (nvkm_ltc_drain(ltc) || ret)
+		nvkm_error(&ltc->subdev, "failed to write back compressed buffers\n");
+}
+
 static void
 gk20a_ltc_cbc_clear(struct nvkm_ltc *ltc, u32 start, u32 limit)
 {
@@ -203,6 +230,7 @@ gk20a_ltc = {
 	.dtor = gk20a_ltc_dtor,
 	.oneinit = gk20a_ltc_oneinit,
 	.init = gk20a_ltc_init,
+	.fini = gk20a_ltc_fini,
 	.intr = gf100_ltc_intr,
 	.cbc_clear = gk20a_ltc_cbc_clear,
 	.cbc_wait = gk20a_ltc_cbc_wait,

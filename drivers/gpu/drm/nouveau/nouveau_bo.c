@@ -219,7 +219,7 @@ nouveau_bo_fixup_align(struct nouveau_bo *nvbo, int *align, u64 *size)
  * and nouveau_bo_l2_off() makes them volatile before they are exported or
  * mapped by the CPU.
  */
-static int nouveau_tegra_l2cache = 1;
+int nouveau_tegra_l2cache = 1;
 MODULE_PARM_DESC(tegra_l2cache, "Let the GPU's L2 cache GPU-private buffers on Tegra (default: 1, for new buffers)");
 module_param_named(tegra_l2cache, nouveau_tegra_l2cache, int, 0644);
 
