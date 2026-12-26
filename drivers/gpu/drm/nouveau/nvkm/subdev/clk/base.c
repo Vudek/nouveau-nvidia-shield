@@ -332,8 +332,10 @@ nvkm_pstate_work(struct work_struct *work)
 	if (pstate != clk->pstate) {
 		int ret = nvkm_pstate_prog(clk, pstate);
 		if (ret) {
-			nvkm_error(subdev, "error setting pstate %d: %d\n",
-				   pstate, ret);
+			nvkm_error_ratelimited(subdev, "error setting pstate %d: %d\n",
+					       pstate, ret);
+			/* Let the next request try again. */
+			clk->pstate = -1;
 		}
 	}
 
