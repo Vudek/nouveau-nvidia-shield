@@ -109,6 +109,7 @@ nouveau_gart_manager_new(struct ttm_resource_manager *man,
 	if (ret)
 		return ret;
 
+	nouveau_mem(*res)->l2_ok = nvbo->l2_ok;
 	ttm_resource_init(bo, place, *res);
 	(*res)->start = 0;
 	return 0;

@@ -383,8 +383,11 @@ nouveau_gem_object_close(struct drm_gem_object *gem, struct drm_file *file_priv)
 static int
 nouveau_gem_object_vmap(struct drm_gem_object *gem, struct iosys_map *map)
 {
-	int ret = drm_gem_ttm_vmap(gem, map);
+	int ret;
 
+	nouveau_bo_l2_off(nouveau_gem_object(gem), true);
+
+	ret = drm_gem_ttm_vmap(gem, map);
 	if (!ret) {
 		struct nouveau_bo *nvbo = nouveau_gem_object(gem);
 
@@ -407,6 +410,14 @@ nouveau_gem_object_vunmap(struct drm_gem_object *gem, struct iosys_map *map)
 	nvbo->sync_pending = true;
 }
 
+static int
+nouveau_gem_object_mmap(struct drm_gem_object *gem, struct vm_area_struct *vma)
+{
+	nouveau_bo_l2_off(nouveau_gem_object(gem), false);
+
+	return drm_gem_ttm_mmap(gem, vma);
+}
+
 const struct drm_gem_object_funcs nouveau_gem_object_funcs = {
 	.free = nouveau_gem_object_del,
 	.open = nouveau_gem_object_open,
@@ -417,7 +428,7 @@ const struct drm_gem_object_funcs nouveau_gem_object_funcs = {
 	.get_sg_table = nouveau_gem_prime_get_sg_table,
 	.vmap = nouveau_gem_object_vmap,
 	.vunmap = nouveau_gem_object_vunmap,
-	.mmap = drm_gem_ttm_mmap,
+	.mmap = nouveau_gem_object_mmap,
 	.vm_ops = &nouveau_ttm_vm_ops,
 };
 
