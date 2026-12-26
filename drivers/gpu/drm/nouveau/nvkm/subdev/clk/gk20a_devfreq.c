@@ -128,8 +128,11 @@ struct gk20a_devfreq {
 	/** @idle: The next submission has to restart the polling. */
 	atomic_t idle;
 
-	/** @wake_work: Restarts the polling. */
+	/** @wake_work: Restarts the polling, disabled unless @wake_enabled. */
 	struct work_struct wake_work;
+
+	/** @wake_enabled: The governor runs and is not suspended. */
+	bool wake_enabled;
 };
 
 /*
@@ -139,11 +142,11 @@ struct gk20a_devfreq {
  */
 static unsigned int gpu_polling_ms = 16;
 module_param_named(gpu_polling_ms, gpu_polling_ms, uint, 0644);
-MODULE_PARM_DESC(gpu_polling_ms, "GPU devfreq polling interval in ms (default 16)");
+MODULE_PARM_DESC(gpu_polling_ms, "GPU devfreq polling interval in ms for all governors, 10 to 1000 (default 16)");
 
 static unsigned int gpu_target_load = 70;
 module_param_named(gpu_target_load, gpu_target_load, uint, 0644);
-MODULE_PARM_DESC(gpu_target_load, "GPU load in percent that the clock is chosen for, lower is faster (default 70)");
+MODULE_PARM_DESC(gpu_target_load, "GPU load in percent that gk20a_load chooses the clock for, 10 to 90, lower is faster (default 70)");
 
 static unsigned int gpu_upthreshold = 45;
 module_param_named(gpu_upthreshold, gpu_upthreshold, uint, 0644);
@@ -446,20 +449,48 @@ static int gk20a_gov_get_target_freq(struct devfreq *devfreq, unsigned long *fre
 	return 0;
 }
 
+/* Forget the polls from before the governor was stopped or suspended. */
+static void gk20a_gov_reset(struct gk20a_devfreq *gdevfreq)
+{
+	gdevfreq->saturated = 0;
+	gdevfreq->low_polls = 0;
+	gdevfreq->low_pstate = 0;
+	gdevfreq->idle_polls = 0;
+	atomic_set(&gdevfreq->idle, 0);
+}
+
+/*
+ * A submission can queue the work at any time. While it is disabled, this does
+ * nothing, so the polling can't restart behind the back of the devfreq core.
+ * The core can switch the governor while it is suspended, so the events don't
+ * always come in pairs.
+ */
+static void gk20a_gov_enable_wake(struct gk20a_devfreq *gdevfreq, bool enable)
+{
+	if (gdevfreq->wake_enabled == enable)
+		return;
+	gdevfreq->wake_enabled = enable;
+
+	if (enable)
+		enable_work(&gdevfreq->wake_work);
+	else
+		disable_work_sync(&gdevfreq->wake_work);
+}
+
 static int gk20a_gov_event_handler(struct devfreq *devfreq, unsigned int event, void *data)
 {
 	struct gk20a_devfreq *gdevfreq = dev_to_gk20a_devfreq(devfreq->dev.parent);
 
-	if (event == DEVFREQ_GOV_STOP || event == DEVFREQ_GOV_SUSPEND) {
-		atomic_set(&gdevfreq->idle, 0);
-		cancel_work_sync(&gdevfreq->wake_work);
-	}
-
 	switch (event) {
 	case DEVFREQ_GOV_START:
+		/* The work can run before devfreq_add_device() returns. */
+		gdevfreq->devfreq = devfreq;
+		gk20a_gov_reset(gdevfreq);
+		gk20a_gov_enable_wake(gdevfreq, true);
 		devfreq_monitor_start(devfreq);
 		break;
 	case DEVFREQ_GOV_STOP:
+		gk20a_gov_enable_wake(gdevfreq, false);
 		devfreq_monitor_stop(devfreq);
 		/* This isn't done if the governor has stopped the polling. */
 		cancel_delayed_work_sync(&devfreq->work);
@@ -468,9 +499,12 @@ static int gk20a_gov_event_handler(struct devfreq *devfreq, unsigned int event, 
 		devfreq_update_interval(devfreq, data);
 		break;
 	case DEVFREQ_GOV_SUSPEND:
+		gk20a_gov_enable_wake(gdevfreq, false);
 		devfreq_monitor_suspend(devfreq);
 		break;
 	case DEVFREQ_GOV_RESUME:
+		gk20a_gov_reset(gdevfreq);
+		gk20a_gov_enable_wake(gdevfreq, true);
 		devfreq_monitor_resume(devfreq);
 		break;
 	}
@@ -607,6 +641,7 @@ int gk20a_devfreq_init(struct nvkm_clk *base, struct gk20a_devfreq **gdevfreq)
 		      new_gdevfreq->gov_data.upthreshold - 1);
 	new_gdevfreq->profile.polling_ms = clamp(gpu_polling_ms, 10u, 1000u);
 	INIT_WORK(&new_gdevfreq->wake_work, gk20a_devfreq_wake_work);
+	disable_work(&new_gdevfreq->wake_work);
 
 	ret = devm_devfreq_add_governor(device->dev, &gk20a_governor);
 	if (ret) {
