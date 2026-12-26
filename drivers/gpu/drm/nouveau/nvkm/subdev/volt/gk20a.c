@@ -123,6 +123,13 @@ gk20a_volt_set_id(struct nvkm_volt *base, u8 id, int condition)
 	int target_uv = volt->base.vid[id].uv;
 	int ret;
 
+	/*
+	 * An error would look like a voltage below any target. The caller
+	 * ignores -ENODEV, so do not pass the original code on.
+	 */
+	if (condition && prev_uv < 0)
+		return -EIO;
+
 	nvkm_debug(subdev, "prev=%d, target=%d, condition=%d\n",
 		   prev_uv, target_uv, condition);
 	if (!condition ||
