@@ -124,7 +124,9 @@ struct dma_buf *nouveau_gem_prime_export(struct drm_gem_object *gobj,
 		return ERR_PTR(-EPERM);
 
 	/* Other devices, like the display, don't read it through the GPU's L2 */
-	nouveau_bo_l2_off(nvbo, false);
+	ret = nouveau_bo_l2_off(nvbo);
+	if (ret)
+		return ERR_PTR(ret);
 
 	ret = ttm_bo_setup_export(&nvbo->bo, &ctx);
 	if (ret)

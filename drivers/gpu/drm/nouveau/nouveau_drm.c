@@ -726,6 +726,7 @@ nouveau_drm_device_del(struct nouveau_drm *drm)
 	nvif_client_dtor(&drm->_client);
 	nvif_parent_dtor(&drm->parent);
 
+	mutex_destroy(&drm->l2.lock);
 	mutex_destroy(&drm->client_mutex);
 	kfree(drm);
 }
@@ -761,6 +762,7 @@ nouveau_drm_device_new(const struct drm_driver *drm_driver, struct device *paren
 
 	nvif_parent_ctor(&nouveau_parent, &drm->parent);
 	mutex_init(&drm->client_mutex);
+	mutex_init(&drm->l2.lock);
 	drm->_client.object.parent = &drm->parent;
 
 	ret = nvif_driver_init(NULL, nouveau_config, nouveau_debug, "drm",

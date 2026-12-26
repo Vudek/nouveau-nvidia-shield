@@ -35,14 +35,42 @@
 
 #include <subdev/ltc.h>
 
+static void
+nouveau_mem_l2_flush_locked(struct nouveau_drm *drm)
+{
+	int ret;
+
+	/* Before the flush, as memory that is freed meanwhile sets it again */
+	WRITE_ONCE(drm->l2.stale, false);
+
+	ret = nvkm_ltc_drain(nvxx_device(drm)->ltc);
+	if (ret) {
+		WRITE_ONCE(drm->l2.stale, true);
+		NV_ERROR(drm, "L2 flush failed: %d\n", ret);
+	}
+}
+
 /* Write back and invalidate the GPU's L2 */
 void
 nouveau_mem_l2_flush(struct nouveau_mem *mem)
 {
-	int ret = nvkm_ltc_drain(nvxx_device(mem->drm)->ltc);
+	mutex_lock(&mem->drm->l2.lock);
+	nouveau_mem_l2_flush_locked(mem->drm);
+	mutex_unlock(&mem->drm->l2.lock);
+}
 
-	if (ret)
-		NV_ERROR(mem->drm, "L2 flush failed: %d\n", ret);
+/*
+ * The L2 can also hold lines of memory that was mapped volatile. Those are
+ * never dirty, but a cached mapping of the same memory would read them, so
+ * they have to go before the first one after memory was freed.
+ */
+static void
+nouveau_mem_l2_flush_stale(struct nouveau_mem *mem)
+{
+	mutex_lock(&mem->drm->l2.lock);
+	if (READ_ONCE(mem->drm->l2.stale))
+		nouveau_mem_l2_flush_locked(mem->drm);
+	mutex_unlock(&mem->drm->l2.lock);
 }
 
 int
@@ -73,6 +101,7 @@ nouveau_mem_map(struct nouveau_mem *mem,
 		if (mem->mem.type & NVIF_MEM_VRAM) {
 			args.gf100.vol = 0;
 		} else if (mem->l2_ok) {
+			nouveau_mem_l2_flush_stale(mem);
 			args.gf100.vol = 0;
 			mem->l2_cached = true;
 		} else {
@@ -97,15 +126,14 @@ nouveau_mem_fini(struct nouveau_mem *mem)
 	nvif_vmm_put(&mem->drm->client.vmm.vmm, &mem->vma[1]);
 	nvif_vmm_put(&mem->drm->client.vmm.vmm, &mem->vma[0]);
 	/*
-	 * Before the memory is reused, also if it was mapped volatile: the L2
-	 * can still hold lines of what was at its address before, and the GPU
-	 * would read those instead of the next buffer's data.
+	 * Dirty lines must not be written back once the memory is reused. What
+	 * was only mapped volatile has none, see nouveau_mem_l2_flush_stale().
 	 */
-	if (mem->l2_cached ||
-	    (nouveau_tegra_l2cache &&
-	     mem->drm->client.device.info.platform == NV_DEVICE_INFO_V0_SOC)) {
+	if (mem->l2_cached) {
 		nouveau_mem_l2_flush(mem);
 		mem->l2_cached = false;
+	} else {
+		WRITE_ONCE(mem->drm->l2.stale, true);
 	}
 	mutex_lock(&mem->drm->client_mutex);
 	nvif_mem_dtor(&mem->mem);

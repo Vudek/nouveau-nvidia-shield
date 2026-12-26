@@ -249,6 +249,12 @@ struct nouveau_drm {
 		struct list_head io_reserve_lru;
 	} ttm;
 
+	/* The GPU's L2 on Tegra, see nouveau_mem_l2_flush_stale() */
+	struct {
+		struct mutex lock;	/* serialises checking stale and the flush */
+		bool stale;		/* it may have lines of freed memory */
+	} l2;
+
 	/* GEM interface support */
 	struct {
 		u64 vram_available;

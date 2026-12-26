@@ -219,7 +219,7 @@ nouveau_bo_fixup_align(struct nouveau_bo *nvbo, int *align, u64 *size)
  * and nouveau_bo_l2_off() makes them volatile before they are exported or
  * mapped by the CPU.
  */
-int nouveau_tegra_l2cache = 1;
+static int nouveau_tegra_l2cache = 1;
 MODULE_PARM_DESC(tegra_l2cache, "Let the GPU's L2 cache GPU-private buffers on Tegra (default: 1, for new buffers)");
 module_param_named(tegra_l2cache, nouveau_tegra_l2cache, int, 0644);
 
@@ -287,7 +287,9 @@ nouveau_bo_alloc(struct nouveau_cli *cli, u64 *size, int *align, u32 domain,
 		}
 
 		nvbo->comp = mmu->kind[nvbo->kind] != nvbo->kind;
+		/* VM_BIND maps BOs itself, which nouveau_bo_l2_off() can't change */
 		nvbo->l2_ok = nouveau_tegra_l2cache && nvbo->kind &&
+			      !nouveau_cli_uvmm(cli) &&
 			      cli->device.info.platform == NV_DEVICE_INFO_V0_SOC;
 	} else if (cli->device.info.family >= NV_DEVICE_INFO_V0_TESLA) {
 		nvbo->kind = (tile_flags & 0x00007f00) >> 8;
@@ -703,33 +705,52 @@ int nouveau_bo_unpin(struct nouveau_bo *nvbo)
 	return 0;
 }
 
-/* Keep the BO out of the GPU's L2 from now on, because others will access it */
-void
-nouveau_bo_l2_off(struct nouveau_bo *nvbo, bool locked)
+/*
+ * Keep the BO out of the GPU's L2 from now on, because others will access it.
+ * Call it without the reservation.
+ */
+int
+nouveau_bo_l2_off(struct nouveau_bo *nvbo)
 {
 	struct ttm_buffer_object *bo = &nvbo->bo;
+	struct dma_resv *resv = bo->base.resv;
 	struct nouveau_vma *vma;
 	struct nouveau_mem *mem;
+	long lret;
+	int ret;
 
 	if (!READ_ONCE(nvbo->l2_ok))
-		return;
+		return 0;
 
-	if (!locked)
-		dma_resv_lock(bo->base.resv, NULL);
+	/*
+	 * Wait without the reservation, so that other submissions that use the
+	 * BO don't have to wait for it. Then recheck with it held, so that no
+	 * new job can be added while the mappings change.
+	 */
+	for (;;) {
+		lret = dma_resv_wait_timeout(resv, DMA_RESV_USAGE_BOOKKEEP, true,
+					     MAX_SCHEDULE_TIMEOUT);
+		if (lret < 0)
+			return lret;
 
-	if (!nvbo->l2_ok)
+		ret = ttm_bo_reserve(bo, true, false, NULL);
+		if (ret)
+			return ret;
+
+		if (dma_resv_test_signaled(resv, DMA_RESV_USAGE_BOOKKEEP))
+			break;
+		ttm_bo_unreserve(bo);
+	}
+
+	if (!nvbo->l2_ok || !bo->resource ||
+	    bo->resource->mem_type != TTM_PL_TT)
 		goto out;
-	nvbo->l2_ok = false;
 
-	if (!bo->resource || bo->resource->mem_type != TTM_PL_TT)
-		goto out;
 	mem = nouveau_mem(bo->resource);
 	mem->l2_ok = false;
 	if (!mem->l2_cached)
 		goto out;
 
-	dma_resv_wait_timeout(bo->base.resv, DMA_RESV_USAGE_BOOKKEEP, false,
-			      MAX_SCHEDULE_TIMEOUT);
 	list_for_each_entry(vma, &nvbo->vma_list, head) {
 		if (vma->mem == mem)
 			nouveau_vma_unmap(vma);
@@ -741,8 +762,10 @@ nouveau_bo_l2_off(struct nouveau_bo *nvbo, bool locked)
 			WARN_ON(nouveau_vma_map(vma, mem));
 	}
 out:
-	if (!locked)
-		dma_resv_unlock(bo->base.resv);
+	/* Last, as others don't wait for the reservation once it's cleared */
+	WRITE_ONCE(nvbo->l2_ok, false);
+	ttm_bo_unreserve(bo);
+	return 0;
 }
 
 int
@@ -750,11 +773,14 @@ nouveau_bo_map(struct nouveau_bo *nvbo)
 {
 	int ret;
 
+	ret = nouveau_bo_l2_off(nvbo);
+	if (ret)
+		return ret;
+
 	ret = ttm_bo_reserve(&nvbo->bo, false, false, NULL);
 	if (ret)
 		return ret;
 
-	nouveau_bo_l2_off(nvbo, true);
 	ret = ttm_bo_kmap(&nvbo->bo, 0, PFN_UP(nvbo->bo.base.size), &nvbo->kmap);
 	if (!ret) {
 		nvbo->kmap_persistent = true;

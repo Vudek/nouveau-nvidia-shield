@@ -278,6 +278,13 @@ nouveau_gem_object_open(struct drm_gem_object *gem, struct drm_file *file_priv)
 	    drm_gpuvm_resv(&uvmm->base) != nvbo->bo.base.resv)
 		return -EPERM;
 
+	/* VM_BIND always maps it volatile, so the other mappings have to be too */
+	if (uvmm) {
+		ret = nouveau_bo_l2_off(nvbo);
+		if (ret)
+			return ret;
+	}
+
 	ret = ttm_bo_reserve(&nvbo->bo, false, false, NULL);
 	if (ret)
 		return ret;
@@ -380,14 +387,15 @@ nouveau_gem_object_close(struct drm_gem_object *gem, struct drm_file *file_priv)
 	ttm_bo_unreserve(&nvbo->bo);
 }
 
+/*
+ * On Tegra only importers of the dma-buf vmap it, and nouveau_bo_l2_off() was
+ * done when it was exported.
+ */
 static int
 nouveau_gem_object_vmap(struct drm_gem_object *gem, struct iosys_map *map)
 {
-	int ret;
+	int ret = drm_gem_ttm_vmap(gem, map);
 
-	nouveau_bo_l2_off(nouveau_gem_object(gem), true);
-
-	ret = drm_gem_ttm_vmap(gem, map);
 	if (!ret) {
 		struct nouveau_bo *nvbo = nouveau_gem_object(gem);
 
@@ -413,9 +421,9 @@ nouveau_gem_object_vunmap(struct drm_gem_object *gem, struct iosys_map *map)
 static int
 nouveau_gem_object_mmap(struct drm_gem_object *gem, struct vm_area_struct *vma)
 {
-	nouveau_bo_l2_off(nouveau_gem_object(gem), false);
+	int ret = nouveau_bo_l2_off(nouveau_gem_object(gem));
 
-	return drm_gem_ttm_mmap(gem, vma);
+	return ret ? ret : drm_gem_ttm_mmap(gem, vma);
 }
 
 const struct drm_gem_object_funcs nouveau_gem_object_funcs = {
