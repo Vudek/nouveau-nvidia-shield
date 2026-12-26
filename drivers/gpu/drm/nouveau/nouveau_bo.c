@@ -211,6 +211,36 @@ nouveau_bo_fixup_align(struct nouveau_bo *nvbo, int *align, u64 *size)
 	*size = roundup_64(*size, PAGE_SIZE);
 }
 
+/*
+ * Tegra has no VRAM: every buffer is system memory, which is mapped volatile,
+ * so that the GPU's L2 doesn't keep it and every texture fetch goes to DRAM.
+ * The CPU and the display read memory directly, so the L2 may only hold data
+ * of buffers that nobody but the GPU sees. Tiled buffers start out like that,
+ * and nouveau_bo_l2_off() makes them volatile before they are exported or
+ * mapped by the CPU.
+ */
+static int nouveau_tegra_l2cache = 1;
+MODULE_PARM_DESC(tegra_l2cache, "Let the GPU's L2 cache GPU-private buffers on Tegra (default: 1, for new buffers)");
+module_param_named(tegra_l2cache, nouveau_tegra_l2cache, int, 0644);
+
+/*
+ * System memory gets 4 KiB GPU pages by default, so on Tegra the GPU's TLBs
+ * cover little of a large texture. Map large user buffers with big pages there.
+ * nouveau_ttm_init() asks TTM for chunks of that size, and nvkm maps those that
+ * aren't physically contiguous through the IOMMU.
+ */
+static unsigned int nouveau_tegra_bigpage = SZ_512K;
+MODULE_PARM_DESC(tegra_bigpage, "Tegra: smallest user buffer in bytes that gets big GPU pages (default: 512 KiB, 0: never, for new buffers)");
+module_param_named(tegra_bigpage, nouveau_tegra_bigpage, uint, 0644);
+
+static bool
+nouveau_bo_host_bigpage(struct nouveau_drm *drm, u64 size, bool internal)
+{
+	unsigned int min = READ_ONCE(nouveau_tegra_bigpage);
+
+	return drm->ttm.host_bigpage && !internal && min && size >= min;
+}
+
 struct nouveau_bo *
 nouveau_bo_alloc(struct nouveau_cli *cli, u64 *size, int *align, u32 domain,
 		 u32 tile_mode, u32 tile_flags, bool internal)
@@ -257,6 +287,10 @@ nouveau_bo_alloc(struct nouveau_cli *cli, u64 *size, int *align, u32 domain,
 		}
 
 		nvbo->comp = mmu->kind[nvbo->kind] != nvbo->kind;
+		/* VM_BIND maps BOs itself, which nouveau_bo_l2_off() can't change */
+		nvbo->l2_ok = nouveau_tegra_l2cache && nvbo->kind &&
+			      !nouveau_cli_uvmm(cli) &&
+			      cli->device.info.platform == NV_DEVICE_INFO_V0_SOC;
 	} else if (cli->device.info.family >= NV_DEVICE_INFO_V0_TESLA) {
 		nvbo->kind = (tile_flags & 0x00007f00) >> 8;
 		nvbo->comp = (tile_flags & 0x00030000) >> 16;
@@ -283,7 +317,9 @@ nouveau_bo_alloc(struct nouveau_cli *cli, u64 *size, int *align, u32 domain,
 			    (domain & NOUVEAU_GEM_DOMAIN_VRAM) && !vmm->page[i].vram)
 				continue;
 			if ((domain & NOUVEAU_GEM_DOMAIN_GART) &&
-			    (!vmm->page[i].host || vmm->page[i].shift > PAGE_SHIFT))
+			    (!vmm->page[i].host ||
+			     (vmm->page[i].shift > PAGE_SHIFT &&
+			      !nouveau_bo_host_bigpage(drm, *size, internal))))
 				continue;
 
 			/* Select this page size if it's the first that supports
@@ -669,10 +705,77 @@ int nouveau_bo_unpin(struct nouveau_bo *nvbo)
 	return 0;
 }
 
+/*
+ * Keep the BO out of the GPU's L2 from now on, because others will access it.
+ * Call it without the reservation.
+ */
+int
+nouveau_bo_l2_off(struct nouveau_bo *nvbo)
+{
+	struct ttm_buffer_object *bo = &nvbo->bo;
+	struct dma_resv *resv = bo->base.resv;
+	struct nouveau_vma *vma;
+	struct nouveau_mem *mem;
+	long lret;
+	int ret;
+
+	if (!READ_ONCE(nvbo->l2_ok))
+		return 0;
+
+	/*
+	 * Wait without the reservation, so that other submissions that use the
+	 * BO don't have to wait for it. Then recheck with it held, so that no
+	 * new job can be added while the mappings change.
+	 */
+	for (;;) {
+		lret = dma_resv_wait_timeout(resv, DMA_RESV_USAGE_BOOKKEEP, true,
+					     MAX_SCHEDULE_TIMEOUT);
+		if (lret < 0)
+			return lret;
+
+		ret = ttm_bo_reserve(bo, true, false, NULL);
+		if (ret)
+			return ret;
+
+		if (dma_resv_test_signaled(resv, DMA_RESV_USAGE_BOOKKEEP))
+			break;
+		ttm_bo_unreserve(bo);
+	}
+
+	if (!nvbo->l2_ok || !bo->resource ||
+	    bo->resource->mem_type != TTM_PL_TT)
+		goto out;
+
+	mem = nouveau_mem(bo->resource);
+	mem->l2_ok = false;
+	if (!mem->l2_cached)
+		goto out;
+
+	list_for_each_entry(vma, &nvbo->vma_list, head) {
+		if (vma->mem == mem)
+			nouveau_vma_unmap(vma);
+	}
+	nouveau_mem_l2_flush(mem);
+	mem->l2_cached = false;
+	list_for_each_entry(vma, &nvbo->vma_list, head) {
+		if (!vma->mem && vma->addr != ~0ULL && mem->mem.page == nvbo->page)
+			WARN_ON(nouveau_vma_map(vma, mem));
+	}
+out:
+	/* Last, as others don't wait for the reservation once it's cleared */
+	WRITE_ONCE(nvbo->l2_ok, false);
+	ttm_bo_unreserve(bo);
+	return 0;
+}
+
 int
 nouveau_bo_map(struct nouveau_bo *nvbo)
 {
 	int ret;
+
+	ret = nouveau_bo_l2_off(nvbo);
+	if (ret)
+		return ret;
 
 	ret = ttm_bo_reserve(&nvbo->bo, false, false, NULL);
 	if (ret)
@@ -1486,11 +1589,17 @@ nouveau_bo_move(struct ttm_buffer_object *bo, bool evict,
 			return ret;
 	}
 
-	drm_gpuvm_bo_gem_evict(obj, evict);
-	nouveau_bo_move_ntfy(bo, new_reg);
+	/*
+	 * Wait for the GPU before touching its mappings: moving out of GART (e.g. TTM swapping an idle-looking
+	 * buffer out under memory pressure) unmaps the buffer, and work still queued on it would then fault on
+	 * the unmapped addresses and get its channel killed.
+	 */
 	ret = ttm_bo_wait_ctx(bo, ctx);
 	if (ret)
-		goto out_ntfy;
+		return ret;
+
+	drm_gpuvm_bo_gem_evict(obj, evict);
+	nouveau_bo_move_ntfy(bo, new_reg);
 
 	if (drm->client.device.info.family < NV_DEVICE_INFO_V0_TESLA) {
 		ret = nouveau_bo_vm_bind(bo, new_reg, &new_tile);

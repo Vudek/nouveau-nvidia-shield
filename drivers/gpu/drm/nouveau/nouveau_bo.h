@@ -56,6 +56,10 @@ struct nouveau_bo {
 	 * it can't be seen, so gpu_wrote doesn't tell
 	 */
 	bool gpu_untracked;
+	/* The GPU's L2 may cache it, as nobody but the GPU accesses it. Cleared
+	 * for good by nouveau_bo_l2_off().
+	 */
+	bool l2_ok;
 
 	/* Root GEM object we derive the dma_resv of in case this BO is not
 	 * shared between VMs.
@@ -109,6 +113,7 @@ void nouveau_bo_unpin_locked(struct nouveau_bo *nvbo);
 int  nouveau_bo_pin(struct nouveau_bo *, u32 flags, bool contig);
 int  nouveau_bo_unpin(struct nouveau_bo *);
 int  nouveau_bo_map(struct nouveau_bo *);
+int  nouveau_bo_l2_off(struct nouveau_bo *);
 void nouveau_bo_unmap(struct nouveau_bo *);
 void nouveau_bo_placement_set(struct nouveau_bo *, u32 type, u32 busy);
 void nouveau_bo_wr16(struct nouveau_bo *, unsigned index, u16 val);

@@ -11,6 +11,9 @@ struct nouveau_mem {
 	struct nouveau_drm *drm;
 	u8 kind;
 	u8 comp;
+	bool l2_ok;		/* the GPU's L2 may cache it (nouveau_bo.l2_ok) */
+	bool l2_cached;		/* it was mapped so that the L2 caches it */
+	u8 page;		/* GPU page shift of the buffer (nouveau_bo.page) */
 	struct nvif_mem mem;
 	struct nvif_vma vma[2];
 };
@@ -34,6 +37,7 @@ bool nouveau_mem_compatible(struct ttm_resource *res,
 int nouveau_mem_vram(struct ttm_resource *, bool contig, u8 page);
 int nouveau_mem_host(struct ttm_resource *, struct ttm_tt *);
 void nouveau_mem_fini(struct nouveau_mem *);
+void nouveau_mem_l2_flush(struct nouveau_mem *);
 int nouveau_mem_map(struct nouveau_mem *, struct nvif_vmm *, struct nvif_vma *);
 int
 nouveau_mem_map_fixed(struct nouveau_mem *mem,

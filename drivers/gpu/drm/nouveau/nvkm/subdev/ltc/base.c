@@ -66,15 +66,36 @@ nvkm_ltc_zbc_stencil_get(struct nvkm_ltc *ltc, int index, const u32 stencil)
 void
 nvkm_ltc_invalidate(struct nvkm_ltc *ltc)
 {
+	mutex_lock(&ltc->cache_lock);
 	if (ltc->func->invalidate)
 		ltc->func->invalidate(ltc);
+	mutex_unlock(&ltc->cache_lock);
 }
 
 void
 nvkm_ltc_flush(struct nvkm_ltc *ltc)
 {
+	mutex_lock(&ltc->cache_lock);
 	if (ltc->func->flush)
 		ltc->func->flush(ltc);
+	mutex_unlock(&ltc->cache_lock);
+}
+
+/* Exclude instance-memory operations between the two commands. */
+int
+nvkm_ltc_drain(struct nvkm_ltc *ltc)
+{
+	int ret;
+
+	if (!ltc->func->flush || !ltc->func->invalidate)
+		return -EOPNOTSUPP;
+
+	mutex_lock(&ltc->cache_lock);
+	ret = ltc->func->flush(ltc);
+	if (!ret)
+		ret = ltc->func->invalidate(ltc);
+	mutex_unlock(&ltc->cache_lock);
+	return ret;
 }
 
 static void
@@ -139,6 +160,7 @@ nvkm_ltc_new_(const struct nvkm_ltc_func *func, struct nvkm_device *device,
 	nvkm_subdev_ctor(&nvkm_ltc, device, type, inst, &ltc->subdev);
 	ltc->func = func;
 	mutex_init(&ltc->mutex);
+	mutex_init(&ltc->cache_lock);
 	ltc->zbc_color_min = 1; /* reserve 0 for disabled */
 	ltc->zbc_color_max = min(func->zbc_color, NVKM_LTC_MAX_ZBC_COLOR_CNT) - 1;
 	ltc->zbc_depth_min = 1; /* reserve 0 for disabled */

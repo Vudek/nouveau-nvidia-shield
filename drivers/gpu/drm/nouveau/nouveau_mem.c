@@ -33,6 +33,46 @@
 #include <nvif/if900b.h>
 #include <nvif/if900d.h>
 
+#include <subdev/ltc.h>
+
+static void
+nouveau_mem_l2_flush_locked(struct nouveau_drm *drm)
+{
+	int ret;
+
+	/* Before the flush, as memory that is freed meanwhile sets it again */
+	WRITE_ONCE(drm->l2.stale, false);
+
+	ret = nvkm_ltc_drain(nvxx_device(drm)->ltc);
+	if (ret) {
+		WRITE_ONCE(drm->l2.stale, true);
+		NV_ERROR(drm, "L2 flush failed: %d\n", ret);
+	}
+}
+
+/* Write back and invalidate the GPU's L2 */
+void
+nouveau_mem_l2_flush(struct nouveau_mem *mem)
+{
+	mutex_lock(&mem->drm->l2.lock);
+	nouveau_mem_l2_flush_locked(mem->drm);
+	mutex_unlock(&mem->drm->l2.lock);
+}
+
+/*
+ * The L2 can also hold lines of memory that was mapped volatile. Those are
+ * never dirty, but a cached mapping of the same memory would read them, so
+ * they have to go before the first one after memory was freed.
+ */
+static void
+nouveau_mem_l2_flush_stale(struct nouveau_mem *mem)
+{
+	mutex_lock(&mem->drm->l2.lock);
+	if (READ_ONCE(mem->drm->l2.stale))
+		nouveau_mem_l2_flush_locked(mem->drm);
+	mutex_unlock(&mem->drm->l2.lock);
+}
+
 int
 nouveau_mem_map(struct nouveau_mem *mem,
 		struct nvif_vmm *vmm, struct nvif_vma *vma)
@@ -58,10 +98,15 @@ nouveau_mem_map(struct nouveau_mem *mem,
 	case NVIF_CLASS_VMM_GM200:
 	case NVIF_CLASS_VMM_GP100:
 		args.gf100.version = 0;
-		if (mem->mem.type & NVIF_MEM_VRAM)
+		if (mem->mem.type & NVIF_MEM_VRAM) {
 			args.gf100.vol = 0;
-		else
+		} else if (mem->l2_ok) {
+			nouveau_mem_l2_flush_stale(mem);
+			args.gf100.vol = 0;
+			mem->l2_cached = true;
+		} else {
 			args.gf100.vol = 1;
+		}
 		args.gf100.ro = 0;
 		args.gf100.priv = 0;
 		args.gf100.kind = mem->kind;
@@ -80,6 +125,16 @@ nouveau_mem_fini(struct nouveau_mem *mem)
 {
 	nvif_vmm_put(&mem->drm->client.vmm.vmm, &mem->vma[1]);
 	nvif_vmm_put(&mem->drm->client.vmm.vmm, &mem->vma[0]);
+	/*
+	 * Dirty lines must not be written back once the memory is reused. What
+	 * was only mapped volatile has none, see nouveau_mem_l2_flush_stale().
+	 */
+	if (mem->l2_cached) {
+		nouveau_mem_l2_flush(mem);
+		mem->l2_cached = false;
+	} else {
+		WRITE_ONCE(mem->drm->l2.stale, true);
+	}
 	mutex_lock(&mem->drm->client_mutex);
 	nvif_mem_dtor(&mem->mem);
 	mutex_unlock(&mem->drm->client_mutex);
@@ -92,7 +147,7 @@ nouveau_mem_host(struct ttm_resource *reg, struct ttm_tt *tt)
 	struct nouveau_drm *drm = mem->drm;
 	struct nvif_mmu *mmu = &drm->mmu;
 	struct nvif_mem_ram_v0 args = {};
-	u8 type;
+	u8 type, page = PAGE_SHIFT;
 	int ret;
 
 	if (!nouveau_drm_use_coherent_gpu_mapping(drm))
@@ -108,13 +163,16 @@ nouveau_mem_host(struct ttm_resource *reg, struct ttm_tt *tt)
 		mem->comp = 0;
 	}
 
-	if (tt->sg)
+	if (tt->sg) {
 		args.sgl = tt->sg->sgl;
-	else
+	} else {
 		args.dma = tt->dma_address;
+		if (mem->page > PAGE_SHIFT)
+			page = mem->page;
+	}
 
 	mutex_lock(&drm->client_mutex);
-	ret = nvif_mem_ctor_type(mmu, "ttmHostMem", mmu->mem, type, PAGE_SHIFT,
+	ret = nvif_mem_ctor_type(mmu, "ttmHostMem", mmu->mem, type, page,
 				 reg->size,
 				 &args, sizeof(args), &mem->mem);
 	mutex_unlock(&drm->client_mutex);
