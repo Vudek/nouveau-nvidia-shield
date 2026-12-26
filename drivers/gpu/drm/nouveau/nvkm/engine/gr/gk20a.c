@@ -186,14 +186,19 @@ gk20a_gr_set_hww_esr_report_mask(struct gf100_gr *gr)
 	nvkm_wr32(device, 0x419e4c, 0x7f);
 }
 
+static bool gk20a_gating = true;
+MODULE_PARM_DESC(gk20a_gating, "Gate the clocks of idle GK20A graphics units (default: true)");
+module_param_named(gk20a_gating, gk20a_gating, bool, 0444);
+
 int
 gk20a_gr_init(struct gf100_gr *gr)
 {
 	struct nvkm_device *device = gr->base.engine.subdev.device;
+	/* This init path is also used by later Tegra GPUs. */
+	const bool gating = gk20a_gating && device->chipset == 0xea;
 	int ret;
 
-	/* This init path is also used by later Tegra GPUs. */
-	if (device->chipset == 0xea)
+	if (gating)
 		nvkm_mask(device, 0x020200, 0x00000003, 0); /* GR RUN */
 
 	/* Clear SCC RAM */
@@ -209,7 +214,7 @@ gk20a_gr_init(struct gf100_gr *gr)
 	if (ret)
 		return ret;
 
-	if (device->chipset == 0xea)
+	if (gating)
 		gf100_gr_mmio(gr, gk20a_slcg);
 
 	/* MMU debug buffer */
@@ -224,7 +229,7 @@ gk20a_gr_init(struct gf100_gr *gr)
 
 	gr->func->init_rop_active_fbps(gr);
 
-	if (device->chipset == 0xea)
+	if (gating)
 		gf100_gr_mmio(gr, gk20a_blcg);
 
 	/* Enable FIFO access */
@@ -259,12 +264,14 @@ gk20a_gr_init(struct gf100_gr *gr)
 	gf100_gr_zbc_init(gr);
 
 	ret = gf100_gr_init_ctxctl(gr);
-	if (ret || device->chipset != 0xea)
+	if (ret || !gating)
 		return ret;
 
 	/*
 	 * Keep GR running until FECS is ready. Allow engine clock gating
-	 * after 2 << 9 idle cycles. Leave power and CE controls alone.
+	 * after 2 << 9 idle cycles, which is set in 0x020200. The FECS and
+	 * HUBMMU filters add to that and are 0 in NVIDIA's driver as well.
+	 * Leave power and CE controls alone.
 	 */
 	nvkm_wr32(device, 0x020288, 0); /* FECS idle filter */
 	nvkm_wr32(device, 0x02028c, 0); /* HUBMMU idle filter */
