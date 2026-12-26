@@ -440,6 +440,29 @@ const struct drm_gem_object_funcs nouveau_gem_object_funcs = {
 	.vm_ops = &nouveau_ttm_vm_ops,
 };
 
+/*
+ * Tegra has no VRAM. Buffers that userspace requests there are in system memory,
+ * and because userspace fills them with GPU copies instead of writing to them
+ * through a mapping, the GPU's L2 may cache them. nouveau_bo_l2_off() still makes
+ * them volatile if they are mapped or exported.
+ */
+static bool
+nouveau_gem_vram_is_gart(struct nouveau_drm *drm)
+{
+	return drm->client.device.info.platform == NV_DEVICE_INFO_V0_SOC &&
+	       !drm->client.device.info.ram_size;
+}
+
+static uint32_t
+nouveau_gem_vram_to_gart(uint32_t domains)
+{
+	if (domains & NOUVEAU_GEM_DOMAIN_VRAM) {
+		domains &= ~NOUVEAU_GEM_DOMAIN_VRAM;
+		domains |= NOUVEAU_GEM_DOMAIN_GART;
+	}
+	return domains;
+}
+
 int
 nouveau_gem_new(struct nouveau_cli *cli, u64 size, int align, uint32_t domain,
 		uint32_t tile_mode, uint32_t tile_flags,
@@ -449,6 +472,7 @@ nouveau_gem_new(struct nouveau_cli *cli, u64 size, int align, uint32_t domain,
 	struct nouveau_uvmm *uvmm = nouveau_cli_uvmm(cli);
 	struct dma_resv *resv = NULL;
 	struct nouveau_bo *nvbo;
+	bool l2_ok = false;
 	int ret;
 
 	if (domain & NOUVEAU_GEM_DOMAIN_NO_SHARE) {
@@ -461,10 +485,16 @@ nouveau_gem_new(struct nouveau_cli *cli, u64 size, int align, uint32_t domain,
 	if (!(domain & (NOUVEAU_GEM_DOMAIN_VRAM | NOUVEAU_GEM_DOMAIN_GART)))
 		domain |= NOUVEAU_GEM_DOMAIN_CPU;
 
+	if ((domain & NOUVEAU_GEM_DOMAIN_VRAM) && nouveau_gem_vram_is_gart(drm)) {
+		domain = nouveau_gem_vram_to_gart(domain);
+		l2_ok = nouveau_bo_l2_allowed(cli);
+	}
+
 	nvbo = nouveau_bo_alloc(cli, &size, &align, domain, tile_mode,
 				tile_flags, false);
 	if (IS_ERR(nvbo))
 		return PTR_ERR(nvbo);
+	nvbo->l2_ok |= l2_ok;
 
 	nvbo->bo.base.funcs = &nouveau_gem_object_funcs;
 	nvbo->no_share = domain & NOUVEAU_GEM_DOMAIN_NO_SHARE;
@@ -586,10 +616,15 @@ nouveau_gem_set_domain(struct drm_gem_object *gem, uint32_t read_domains,
 {
 	struct nouveau_bo *nvbo = nouveau_gem_object(gem);
 	struct ttm_buffer_object *bo = &nvbo->bo;
-	uint32_t domains = valid_domains & nvbo->valid_domains &
-		(write_domains ? write_domains : read_domains);
+	uint32_t domains = write_domains ? write_domains : read_domains;
 	uint32_t pref_domains = 0;
 
+	if (nouveau_gem_vram_is_gart(nouveau_bdev(bo->bdev))) {
+		domains = nouveau_gem_vram_to_gart(domains);
+		valid_domains = nouveau_gem_vram_to_gart(valid_domains);
+	}
+
+	domains &= valid_domains & nvbo->valid_domains;
 	if (!domains)
 		return -EINVAL;
 
