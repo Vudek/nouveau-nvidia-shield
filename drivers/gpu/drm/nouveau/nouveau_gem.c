@@ -389,9 +389,22 @@ nouveau_gem_object_vmap(struct drm_gem_object *gem, struct iosys_map *map)
 		struct nouveau_bo *nvbo = nouveau_gem_object(gem);
 
 		nvbo->cpu_kmapped = true;
-		nvbo->kmap_persistent = true;
+		nvbo->vmap_count++;
 	}
 	return ret;
+}
+
+static void
+nouveau_gem_object_vunmap(struct drm_gem_object *gem, struct iosys_map *map)
+{
+	struct nouveau_bo *nvbo = nouveau_gem_object(gem);
+
+	drm_gem_ttm_vunmap(gem, map);
+
+	if (!--nvbo->vmap_count)
+		nvbo->cpu_kmapped = nvbo->kmap_persistent;
+	/* What was written through it may still be in the caches */
+	nvbo->sync_pending = true;
 }
 
 const struct drm_gem_object_funcs nouveau_gem_object_funcs = {
@@ -403,7 +416,7 @@ const struct drm_gem_object_funcs nouveau_gem_object_funcs = {
 	.unpin = nouveau_gem_prime_unpin,
 	.get_sg_table = nouveau_gem_prime_get_sg_table,
 	.vmap = nouveau_gem_object_vmap,
-	.vunmap = drm_gem_ttm_vunmap,
+	.vunmap = nouveau_gem_object_vunmap,
 	.mmap = drm_gem_ttm_mmap,
 	.vm_ops = &nouveau_ttm_vm_ops,
 };
@@ -615,7 +628,8 @@ validate_fini_no_ticket(struct validate_op *op, struct nouveau_channel *chan,
 			ttm_bo_kunmap(&nvbo->kmap);
 			nouveau_bo_sync_for_device(nvbo);
 			nvbo->sync_pending = false;
-			nvbo->cpu_kmapped = nvbo->kmap_persistent;
+			nvbo->cpu_kmapped = nvbo->kmap_persistent ||
+					    nvbo->vmap_count;
 			nvbo->validate_mapped = false;
 		}
 
