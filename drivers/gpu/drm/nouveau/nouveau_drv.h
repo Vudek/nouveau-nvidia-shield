@@ -309,6 +309,14 @@ struct nouveau_drm {
 
 	struct dev_pm_domain vga_pm_domain;
 
+	/* Set if the driver itself removes the GPU supply, or NULL. */
+	struct device *rpm_dev;
+	/* The GPU state could not be restored. */
+	bool lost;
+	/* Runtime PM is disabled, and the GPU may have no power. */
+	bool sleeps_off;
+	struct work_struct lost_work;
+
 	struct nouveau_svm *svm;
 
 	struct nouveau_dmem *dmem;
@@ -333,6 +341,9 @@ nouveau_drm_use_coherent_gpu_mapping(struct nouveau_drm *drm)
 	return !(mmu->type[drm->ttm.type_host[0]].type & NVIF_MEM_UNCACHED);
 }
 
+int nouveau_drm_wait_idle(struct nouveau_drm *, long timeout);
+int nouveau_do_suspend(struct nouveau_drm *, bool);
+int nouveau_do_resume(struct nouveau_drm *, bool);
 int nouveau_pmops_suspend(struct device *);
 int nouveau_pmops_resume(struct device *);
 bool nouveau_pmops_runtime(void);

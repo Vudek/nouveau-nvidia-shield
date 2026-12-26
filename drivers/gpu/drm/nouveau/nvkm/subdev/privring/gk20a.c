@@ -26,7 +26,6 @@ static void
 gk20a_privring_init_privring_ring(struct nvkm_subdev *privring)
 {
 	struct nvkm_device *device = privring->device;
-	nvkm_mask(device, 0x137250, 0x3f, 0);
 
 	nvkm_mask(device, 0x000200, 0x20, 0);
 	udelay(20);
@@ -35,6 +34,9 @@ gk20a_privring_init_privring_ring(struct nvkm_subdev *privring)
 	nvkm_wr32(device, 0x12004c, 0x4);
 	nvkm_wr32(device, 0x122204, 0x2);
 	nvkm_rd32(device, 0x122204);
+
+	/* The ring reset loses this. Accesses are very slow without it. */
+	nvkm_mask(device, 0x137250, 0x3f, 0);
 
 	/*
 	 * Bug: increase clock timeout to avoid operation failure at high

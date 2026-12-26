@@ -147,6 +147,7 @@ struct nvkm_mmu {
 	} ptc, ptp;
 
 	struct mutex mutex; /* serialises mmu invalidations */
+	bool off; /* Tegra: no register access, protected by mutex */
 
 	struct nvkm_device_oclass user;
 };

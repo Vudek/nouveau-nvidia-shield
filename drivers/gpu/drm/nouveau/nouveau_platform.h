@@ -24,4 +24,5 @@
 #include "nouveau_drv.h"
 
 extern struct platform_driver nouveau_platform_driver;
+extern int nouveau_runtime_pm;
 #endif

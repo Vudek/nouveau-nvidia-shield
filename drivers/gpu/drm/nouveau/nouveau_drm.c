@@ -108,8 +108,8 @@ MODULE_PARM_DESC(atomic, "Expose atomic ioctl (default: disabled)");
 static int nouveau_atomic = 0;
 module_param_named(atomic, nouveau_atomic, int, 0400);
 
-MODULE_PARM_DESC(runpm, "disable (0), force enable (1), optimus only default (-1)");
-static int nouveau_runtime_pm = -1;
+MODULE_PARM_DESC(runpm, "disable (0), force enable (1), optimus only default (-1). GK20A: only with 1, experimental");
+int nouveau_runtime_pm = -1;
 module_param_named(runpm, nouveau_runtime_pm, int, 0400);
 
 static struct drm_driver driver_stub;
@@ -583,7 +583,7 @@ nouveau_drm_device_fini(struct nouveau_drm *drm)
 	struct drm_device *dev = drm->dev;
 	struct nouveau_cli *cli, *temp_cli;
 
-	if (nouveau_pmops_runtime()) {
+	if (dev_is_pci(dev->dev) && nouveau_pmops_runtime()) {
 		pm_runtime_get_sync(dev->dev);
 		pm_runtime_forbid(dev->dev);
 		pm_runtime_dont_use_autosuspend(dev->dev);
@@ -682,7 +682,7 @@ nouveau_drm_device_init(struct nouveau_drm *drm)
 	nouveau_dmem_init(drm);
 	nouveau_led_init(dev);
 
-	if (nouveau_pmops_runtime()) {
+	if (dev_is_pci(dev->dev) && nouveau_pmops_runtime()) {
 		pm_runtime_use_autosuspend(dev->dev);
 		pm_runtime_set_autosuspend_delay(dev->dev, 5000);
 		pm_runtime_set_active(dev->dev);
@@ -750,6 +750,8 @@ nouveau_drm_device_new(const struct drm_driver *drm_driver, struct device *paren
 		return ERR_PTR(-ENOMEM);
 
 	drm->nvkm = device;
+	if (device->func->tegra && device->func->tegra(device)->can_power_off)
+		drm->rpm_dev = parent;
 
 	drm->dev = drm_dev_alloc(drm_driver, parent);
 	if (IS_ERR(drm->dev)) {
@@ -947,7 +949,61 @@ nouveau_drm_remove(struct pci_dev *pdev)
 	pci_disable_device(pdev);
 }
 
-static int
+static long
+nouveau_cli_wait_idle(struct nouveau_cli *cli, long timeout)
+{
+	struct nouveau_abi16_chan *chan;
+	struct nouveau_abi16 *abi16;
+
+	mutex_lock(&cli->mutex);
+	if (cli->sched)
+		timeout = nouveau_sched_wait_idle(cli->sched, timeout);
+
+	abi16 = cli->abi16;
+	if (abi16) {
+		list_for_each_entry(chan, &abi16->channels, head) {
+			if (timeout > 0 && chan->sched)
+				timeout = nouveau_sched_wait_idle(chan->sched, timeout);
+			if (timeout > 0)
+				timeout = nouveau_channel_wait_idle(chan->chan, timeout);
+		}
+	}
+	mutex_unlock(&cli->mutex);
+
+	return timeout;
+}
+
+/*
+ * Wait until no client needs the GPU. User space must be frozen. The schedulers
+ * have to keep running, as buffers may already hold the fences of queued jobs.
+ * Freed buffers and mappings are only released once those fences have signalled,
+ * so flush that work last.
+ */
+int
+nouveau_drm_wait_idle(struct nouveau_drm *drm, long timeout)
+{
+	struct nouveau_cli *cli;
+
+	mutex_lock(&drm->clients_lock);
+	list_for_each_entry(cli, &drm->clients, head) {
+		timeout = nouveau_cli_wait_idle(cli, timeout);
+		if (timeout <= 0) {
+			NV_PRINTK(warn, cli, "GPU work is not finished\n");
+			mutex_unlock(&drm->clients_lock);
+			return timeout ?: -EBUSY;
+		}
+	}
+
+	list_for_each_entry(cli, &drm->clients, head)
+		flush_work(&cli->work);
+	mutex_unlock(&drm->clients_lock);
+
+	flush_work(&drm->client.work);
+	flush_workqueue(drm->ttm.bdev.wq);
+	return 0;
+}
+
+int
 nouveau_do_suspend(struct nouveau_drm *drm, bool runtime)
 {
 	struct drm_device *dev = drm->dev;
@@ -992,7 +1048,9 @@ nouveau_do_suspend(struct nouveau_drm *drm, bool runtime)
 	}
 
 	NV_DEBUG(drm, "suspending object tree...\n");
+	mutex_lock(&drm->client_mutex);
 	ret = nvif_client_suspend(&drm->_client, runtime);
+	mutex_unlock(&drm->client_mutex);
 	if (ret)
 		goto fail_client;
 
@@ -1010,14 +1068,16 @@ fail_display:
 	return ret;
 }
 
-static int
+int
 nouveau_do_resume(struct nouveau_drm *drm, bool runtime)
 {
 	struct drm_device *dev = drm->dev;
 	int ret = 0;
 
 	NV_DEBUG(drm, "resuming object tree...\n");
+	mutex_lock(&drm->client_mutex);
 	ret = nvif_client_resume(&drm->_client);
+	mutex_unlock(&drm->client_mutex);
 	if (ret) {
 		NV_ERROR(drm, "Client resume failed with error: %d\n", ret);
 		return ret;
@@ -1229,13 +1289,16 @@ nouveau_drm_open(struct drm_device *dev, struct drm_file *fpriv)
 	struct nouveau_drm *drm = nouveau_drm(dev);
 	struct nouveau_cli *cli;
 	char name[32];
-	int ret;
+	int ret, idx;
+
+	if (!drm_dev_enter(dev, &idx))
+		return -ENODEV;
 
 	/* need to bring up power immediately if opening device */
 	ret = pm_runtime_get_sync(dev->dev);
 	if (ret < 0 && ret != -EACCES) {
 		pm_runtime_put_autosuspend(dev->dev);
-		return ret;
+		goto exit;
 	}
 
 	rcu_read_lock();
@@ -1264,6 +1327,8 @@ done:
 
 	pm_runtime_mark_last_busy(dev->dev);
 	pm_runtime_put_autosuspend(dev->dev);
+exit:
+	drm_dev_exit(idx);
 	return ret;
 }
 
@@ -1272,7 +1337,7 @@ nouveau_drm_postclose(struct drm_device *dev, struct drm_file *fpriv)
 {
 	struct nouveau_cli *cli = nouveau_cli(fpriv);
 	struct nouveau_drm *drm = nouveau_drm(dev);
-	int dev_index;
+	int dev_index, ret;
 
 	/*
 	 * The device is gone, and as it currently stands all clients are
@@ -1283,7 +1348,10 @@ nouveau_drm_postclose(struct drm_device *dev, struct drm_file *fpriv)
 	if (!drm_dev_enter(dev, &dev_index))
 		return;
 
-	pm_runtime_get_sync(dev->dev);
+	/* Like above, leave the client alone if the GPU does not come back. */
+	ret = pm_runtime_get_sync(dev->dev);
+	if (ret < 0 && (ret != -EACCES || drm->sleeps_off))
+		goto put;
 
 	mutex_lock(&cli->mutex);
 	if (cli->abi16)
@@ -1296,6 +1364,7 @@ nouveau_drm_postclose(struct drm_device *dev, struct drm_file *fpriv)
 
 	nouveau_cli_fini(cli);
 	kfree(cli);
+put:
 	pm_runtime_mark_last_busy(dev->dev);
 	pm_runtime_put_autosuspend(dev->dev);
 	drm_dev_exit(dev_index);
@@ -1333,15 +1402,25 @@ nouveau_drm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct drm_file *filp = file->private_data;
 	struct drm_device *dev = filp->minor->dev;
+	unsigned int nr = _IOC_NR(cmd);
+	bool driver = nr >= DRM_COMMAND_BASE && nr < DRM_COMMAND_END;
 	long ret;
+	int idx = 0;
+
+	/*
+	 * Unplugging the device waits for the driver ioctls that already run.
+	 * The core ioctls can wait without a time limit, so leave them out.
+	 */
+	if (driver && !drm_dev_enter(dev, &idx))
+		return -ENODEV;
 
 	ret = pm_runtime_get_sync(dev->dev);
 	if (ret < 0 && ret != -EACCES) {
 		pm_runtime_put_autosuspend(dev->dev);
-		return ret;
+		goto exit;
 	}
 
-	switch (_IOC_NR(cmd) - DRM_COMMAND_BASE) {
+	switch (nr - DRM_COMMAND_BASE) {
 	case DRM_NOUVEAU_NVIF:
 		ret = nouveau_abi16_ioctl(filp, (void __user *)arg, _IOC_SIZE(cmd));
 		break;
@@ -1352,6 +1431,9 @@ nouveau_drm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 
 	pm_runtime_mark_last_busy(dev->dev);
 	pm_runtime_put_autosuspend(dev->dev);
+exit:
+	if (driver)
+		drm_dev_exit(idx);
 	return ret;
 }
 
@@ -1467,6 +1549,10 @@ nouveau_platform_device_create(const struct nvkm_device_tegra_func *func,
 	err = nvkm_device_tegra_new(func, pdev, nouveau_config, nouveau_debug, pdevice);
 	if (err)
 		goto err_free;
+
+	/* The supply needs to work after a power cycle, so only do it on request. */
+	if (nouveau_runtime_pm != 1)
+		(*pdevice)->func->tegra(*pdevice)->can_power_off = false;
 
 	drm = nouveau_drm_device_new(&driver_platform, &pdev->dev, *pdevice);
 	if (IS_ERR(drm)) {

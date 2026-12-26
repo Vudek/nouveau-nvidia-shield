@@ -115,5 +115,6 @@ struct nouveau_sched {
 int nouveau_sched_create(struct nouveau_sched **psched, struct nouveau_drm *drm,
 			 struct workqueue_struct *wq, u32 credit_limit);
 void nouveau_sched_destroy(struct nouveau_sched **psched);
+long nouveau_sched_wait_idle(struct nouveau_sched *sched, long timeout);
 
 #endif

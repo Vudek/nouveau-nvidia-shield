@@ -101,6 +101,27 @@ nouveau_channel_killed(struct nvif_event *event, void *repv, u32 repc)
 	return NVIF_EVENT_DROP;
 }
 
+/* Return the jiffies left, 0 if the channel is still busy, or an error. */
+long
+nouveau_channel_wait_idle(struct nouveau_channel *chan, long timeout)
+{
+	struct nouveau_fence *fence;
+	int ret;
+
+	if (!chan || !chan->fence || atomic_read(&chan->killed))
+		return timeout;
+
+	ret = nouveau_fence_new(&fence, chan);
+	if (ret)
+		return ret;
+
+	timeout = dma_fence_wait_timeout(&fence->base, false, timeout);
+	nouveau_fence_unref(&fence);
+	if (timeout > 0)
+		nouveau_fence_context_idle(chan);
+	return timeout;
+}
+
 int
 nouveau_channel_idle(struct nouveau_channel *chan)
 {
@@ -114,6 +135,8 @@ nouveau_channel_idle(struct nouveau_channel *chan)
 			ret = nouveau_fence_wait(fence, false, false);
 			nouveau_fence_unref(&fence);
 		}
+		if (!ret)
+			nouveau_fence_context_idle(chan);
 
 		if (ret) {
 			NV_PRINTK(err, cli, "failed to idle channel %d [%s]\n",

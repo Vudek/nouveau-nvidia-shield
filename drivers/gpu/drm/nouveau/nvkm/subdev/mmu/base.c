@@ -391,6 +391,24 @@ nvkm_mmu_init(struct nvkm_subdev *subdev)
 	struct nvkm_mmu *mmu = nvkm_mmu(subdev);
 	if (mmu->func->init)
 		mmu->func->init(mmu);
+
+	mutex_lock(&mmu->mutex);
+	mmu->off = false;
+	mutex_unlock(&mmu->mutex);
+	return 0;
+}
+
+static int
+nvkm_mmu_fini(struct nvkm_subdev *subdev, enum nvkm_suspend_state suspend)
+{
+	struct nvkm_mmu *mmu = nvkm_mmu(subdev);
+
+	if (!subdev->device->func->tegra)
+		return 0;
+
+	mutex_lock(&mmu->mutex);
+	mmu->off = true;
+	mutex_unlock(&mmu->mutex);
 	return 0;
 }
 
@@ -416,6 +434,7 @@ nvkm_mmu = {
 	.dtor = nvkm_mmu_dtor,
 	.oneinit = nvkm_mmu_oneinit,
 	.init = nvkm_mmu_init,
+	.fini = nvkm_mmu_fini,
 };
 
 void

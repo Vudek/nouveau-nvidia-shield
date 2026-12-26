@@ -16,6 +16,7 @@ struct nvkm_ltc {
 
 	struct mutex mutex; /* serialises CBC operations */
 	struct mutex cache_lock; /* writeback and invalidation */
+	bool off; /* Tegra: no register access, protected by cache_lock */
 	u32 num_tags;
 	u32 tag_base;
 	struct nvkm_memory *tag_ram;
