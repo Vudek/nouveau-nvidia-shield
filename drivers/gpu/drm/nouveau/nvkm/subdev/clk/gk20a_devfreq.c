@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <linux/clk.h>
+#include <linux/interconnect.h>
 #include <linux/math64.h>
 #include <linux/moduleparam.h>
 #include <linux/overflow.h>
@@ -52,6 +53,15 @@
 #define PWM_PMU_IDLE_MASK_GR_ENABLED		0x1U
 #define PWM_PMU_IDLE_MASK_CE_2_ENABLED		0x200000U
 
+/*
+ * Memory bandwidth to request, as NVIDIA's driver does: GK20A moves up to 32
+ * bytes per GPU clock and its emc3d ratio asks for 75 % of that. It is scaled
+ * by the load of the last poll, so that an idle GPU at a high clock does not
+ * hold the memory clock up.
+ */
+#define GK20A_EMC_BYTES_PER_CLK			32U
+#define GK20A_EMC_RATIO_MAX			750U	/* per mille */
+
 /**
  * struct gk20a_devfreq - Device frequency management
  */
@@ -81,6 +91,18 @@ struct gk20a_devfreq {
 
 	/** @cooling: devfreq thermal cooling device. */
 	struct thermal_cooling_device *cooling;
+
+	/** @icc_read: Memory path of the GPU's reads, NULL if the DT has none. */
+	struct icc_path *icc_read;
+
+	/** @icc_write: Memory path of the GPU's writes, NULL if the DT has none. */
+	struct icc_path *icc_write;
+
+	/** @load: Busy share of the last polling period, in per mille. */
+	u32 load;
+
+	/** @kbps: Memory bandwidth last requested, in kB/s. */
+	u32 kbps;
 };
 
 /*
@@ -209,6 +231,23 @@ static void gk20a_devfreq_update_utilization(struct gk20a_devfreq *gdevfreq)
 
 	gdevfreq->busy_time = div_u64(gdevfreq->total_time * norm, PMU_BUSY_CYCLES_NORM_MAX);
 	gdevfreq->time_last_update = now;
+	gdevfreq->load = norm;
+}
+
+static void gk20a_devfreq_set_bw(struct gk20a_devfreq *gdevfreq, unsigned long freq)
+{
+	u32 ratio = min(gdevfreq->load, GK20A_EMC_RATIO_MAX);
+	u32 kbps = div_u64((u64)freq * GK20A_EMC_BYTES_PER_CLK * ratio, 1000 * 1000);
+
+	/* Changes below 1/16 are not worth another walk over all requests. */
+	if (kbps == gdevfreq->kbps ||
+	    (kbps && abs_diff(kbps, gdevfreq->kbps) <= gdevfreq->kbps / 16))
+		return;
+	gdevfreq->kbps = kbps;
+
+	/* Average bandwidth, because it adds up with the display's. */
+	icc_set_bw(gdevfreq->icc_read, kBps_to_icc(kbps / 4 * 3), 0);
+	icc_set_bw(gdevfreq->icc_write, kBps_to_icc(kbps / 4), 0);
 }
 
 static int gk20a_devfreq_target(struct device *dev, unsigned long *freq,
@@ -218,6 +257,7 @@ static int gk20a_devfreq_target(struct device *dev, unsigned long *freq,
 	struct nvkm_subdev *subdev = nvkm_device_subdev(drm->nvkm, NVKM_SUBDEV_CLK, 0);
 	struct nvkm_clk *base = nvkm_clk(subdev);
 	struct nvkm_pstate *pstates = base->func->pstates;
+	struct gk20a_devfreq *gdevfreq = dev_to_gk20a_devfreq(dev);
 	int nr_pstates = base->func->nr_pstates;
 	int i, ret;
 
@@ -225,14 +265,22 @@ static int gk20a_devfreq_target(struct device *dev, unsigned long *freq,
 		if (pstates[i].base.domain[nv_clk_src_gpc] * GK20A_CLK_GPC_MDIV >= *freq)
 			break;
 
-	ret = nvkm_clk_ustate(base, pstates[i].pstate, 0);
-	ret |= nvkm_clk_ustate(base, pstates[i].pstate, 1);
-	if (ret) {
-		nvkm_error(subdev, "cannot update clock\n");
-		return ret;
+	/*
+	 * devfreq calls this on every poll, also when the frequency stays the
+	 * same. Each nvkm_clk_ustate() queues the pstate work, which asks every
+	 * power supply whether it is online, so only do it for a new pstate.
+	 */
+	if (base->pstate != i) {
+		ret = nvkm_clk_ustate(base, pstates[i].pstate, 0);
+		ret |= nvkm_clk_ustate(base, pstates[i].pstate, 1);
+		if (ret) {
+			nvkm_error(subdev, "cannot update clock\n");
+			return ret;
+		}
 	}
 
 	*freq = pstates[i].base.domain[nv_clk_src_gpc] * GK20A_CLK_GPC_MDIV;
+	gk20a_devfreq_set_bw(gdevfreq, *freq);
 
 	return 0;
 }
@@ -328,6 +376,16 @@ int gk20a_devfreq_init(struct nvkm_clk *base, struct gk20a_devfreq **gdevfreq)
 		return -ENOMEM;
 	new_gdevfreq->profile = gk20a_devfreq_profile;
 	new_gdevfreq->regs = tdev->regs;
+
+	new_gdevfreq->icc_read = devm_of_icc_get(device->dev, "read");
+	new_gdevfreq->icc_write = devm_of_icc_get(device->dev, "write");
+	if (IS_ERR(new_gdevfreq->icc_read) || IS_ERR(new_gdevfreq->icc_write)) {
+		nvkm_warn(&base->subdev, "no memory bandwidth requests: %pe\n",
+			  IS_ERR(new_gdevfreq->icc_read) ? new_gdevfreq->icc_read :
+							   new_gdevfreq->icc_write);
+		new_gdevfreq->icc_read = NULL;
+		new_gdevfreq->icc_write = NULL;
+	}
 
 	ret = nvkm_clk_read(base, nv_clk_src_gpc);
 	if (ret <= 0)
@@ -433,9 +491,18 @@ int gk20a_devfreq_resume(struct device *dev)
 int gk20a_devfreq_suspend(struct device *dev)
 {
 	struct gk20a_devfreq *gdevfreq = dev_to_gk20a_devfreq(dev);
+	int ret;
 
 	if (!gdevfreq || !gdevfreq->devfreq)
 		return 0;
 
-	return devfreq_suspend_device(gdevfreq->devfreq);
+	ret = devfreq_suspend_device(gdevfreq->devfreq);
+	if (ret)
+		return ret;
+
+	icc_set_bw(gdevfreq->icc_read, 0, 0);
+	icc_set_bw(gdevfreq->icc_write, 0, 0);
+	gdevfreq->kbps = 0;
+
+	return 0;
 }
