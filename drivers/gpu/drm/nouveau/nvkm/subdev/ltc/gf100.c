@@ -157,12 +157,17 @@ gf100_ltc_oneinit_tag_ram(struct nvkm_ltc *ltc)
 {
 	struct nvkm_device *device = ltc->subdev.device;
 	struct nvkm_fb *fb = device->fb;
-	struct nvkm_ram *ram = fb->ram;
+	struct nvkm_ram *ram;
 	u32 bits = (nvkm_rd32(device, 0x100c80) & 0x00001000) ? 16 : 17;
 	u32 tag_size, tag_margin, tag_align;
 	int ret;
 
+	/* nouveau.config can turn it off, and it manages the tags. */
+	if (!fb)
+		return 0;
+
 	/* No VRAM, no tags for now. */
+	ram = fb->ram;
 	if (!ram) {
 		ltc->num_tags = 0;
 		goto mm_init;

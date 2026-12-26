@@ -22,6 +22,7 @@
 #include "vmm.h"
 
 #include <core/memory.h>
+#include <subdev/ltc.h>
 
 int
 gk20a_vmm_aper(enum nvkm_memory_target target)
@@ -33,11 +34,24 @@ gk20a_vmm_aper(enum nvkm_memory_target target)
 	}
 }
 
+/*
+ * Compression only works through the video memory aperture. It reaches system
+ * memory too, and it's the one that GM20B and GP10B use for all of it. The LTC
+ * is set up before the first mapping, so all of them use the same aperture.
+ */
+static int
+gk20a_vmm_aper_comp(enum nvkm_memory_target target)
+{
+	if (nvkm_gk20a_comp && target == NVKM_MEM_TARGET_NCOH)
+		return gk20a_vmm_aper(target);
+	return gf100_vmm_aper(target);
+}
+
 static const struct nvkm_vmm_func
 gk20a_vmm_17 = {
 	.join = gf100_vmm_join,
 	.part = gf100_vmm_part,
-	.aper = gf100_vmm_aper,
+	.aper = gk20a_vmm_aper_comp,
 	.valid = gf100_vmm_valid,
 	.flush = gf100_vmm_flush,
 	.invalidate_pdb = gf100_vmm_invalidate_pdb,
@@ -52,7 +66,7 @@ static const struct nvkm_vmm_func
 gk20a_vmm_16 = {
 	.join = gf100_vmm_join,
 	.part = gf100_vmm_part,
-	.aper = gf100_vmm_aper,
+	.aper = gk20a_vmm_aper_comp,
 	.valid = gf100_vmm_valid,
 	.flush = gf100_vmm_flush,
 	.invalidate_pdb = gf100_vmm_invalidate_pdb,
