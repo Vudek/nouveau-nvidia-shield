@@ -15,6 +15,7 @@ struct nvkm_ltc {
 	u32 lts_nr;
 
 	struct mutex mutex; /* serialises CBC operations */
+	struct mutex cache_lock; /* writeback and invalidation */
 	u32 num_tags;
 	u32 tag_base;
 	struct nvkm_memory *tag_ram;
@@ -36,6 +37,7 @@ int nvkm_ltc_zbc_stencil_get(struct nvkm_ltc *, int index, const u32);
 
 void nvkm_ltc_invalidate(struct nvkm_ltc *);
 void nvkm_ltc_flush(struct nvkm_ltc *);
+int nvkm_ltc_drain(struct nvkm_ltc *);
 
 int gf100_ltc_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_ltc **);
 int gk104_ltc_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_ltc **);

@@ -122,7 +122,7 @@ gf100_ltc_intr(struct nvkm_ltc *ltc)
 	}
 }
 
-void
+int
 gf100_ltc_invalidate(struct nvkm_ltc *ltc)
 {
 	struct nvkm_device *device = ltc->subdev.device;
@@ -133,9 +133,10 @@ gf100_ltc_invalidate(struct nvkm_ltc *ltc)
 
 	if (taken > 0)
 		nvkm_debug(&ltc->subdev, "LTC invalidate took %lld ns\n", taken);
+	return taken < 0 ? -ETIMEDOUT : 0;
 }
 
-void
+int
 gf100_ltc_flush(struct nvkm_ltc *ltc)
 {
 	struct nvkm_device *device = ltc->subdev.device;
@@ -146,6 +147,7 @@ gf100_ltc_flush(struct nvkm_ltc *ltc)
 
 	if (taken > 0)
 		nvkm_debug(&ltc->subdev, "LTC flush took %lld ns\n", taken);
+	return taken < 0 ? -ETIMEDOUT : 0;
 }
 
 /* TODO: Figure out tag memory details and drop the over-cautious allocation.
