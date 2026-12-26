@@ -241,6 +241,14 @@ nouveau_bo_host_bigpage(struct nouveau_drm *drm, u64 size, bool internal)
 	return drm->ttm.host_bigpage && !internal && min && size >= min;
 }
 
+bool
+nouveau_bo_l2_allowed(struct nouveau_cli *cli)
+{
+	/* VM_BIND maps BOs itself, which nouveau_bo_l2_off() can't change */
+	return nouveau_tegra_l2cache && !nouveau_cli_uvmm(cli) &&
+	       cli->device.info.platform == NV_DEVICE_INFO_V0_SOC;
+}
+
 struct nouveau_bo *
 nouveau_bo_alloc(struct nouveau_cli *cli, u64 *size, int *align, u32 domain,
 		 u32 tile_mode, u32 tile_flags, bool internal)
@@ -287,10 +295,7 @@ nouveau_bo_alloc(struct nouveau_cli *cli, u64 *size, int *align, u32 domain,
 		}
 
 		nvbo->comp = mmu->kind[nvbo->kind] != nvbo->kind;
-		/* VM_BIND maps BOs itself, which nouveau_bo_l2_off() can't change */
-		nvbo->l2_ok = nouveau_tegra_l2cache && nvbo->kind &&
-			      !nouveau_cli_uvmm(cli) &&
-			      cli->device.info.platform == NV_DEVICE_INFO_V0_SOC;
+		nvbo->l2_ok = nvbo->kind && nouveau_bo_l2_allowed(cli);
 	} else if (cli->device.info.family >= NV_DEVICE_INFO_V0_TESLA) {
 		nvbo->kind = (tile_flags & 0x00007f00) >> 8;
 		nvbo->comp = (tile_flags & 0x00030000) >> 16;
