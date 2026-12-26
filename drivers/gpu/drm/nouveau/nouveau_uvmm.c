@@ -1285,6 +1285,8 @@ nouveau_uvmm_bind_job_submit(struct nouveau_job *job,
 
 			dma_resv_lock(obj->resv, NULL);
 			op->vm_bo = drm_gpuvm_bo_obtain_locked(&uvmm->base, obj);
+			/* EXEC doesn't tell which BOs the GPU writes to */
+			nouveau_gem_object(obj)->gpu_untracked = true;
 			dma_resv_unlock(obj->resv);
 			if (IS_ERR(op->vm_bo))
 				return PTR_ERR(op->vm_bo);

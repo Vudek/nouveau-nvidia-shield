@@ -46,6 +46,14 @@ struct nouveau_bo {
 	 * last validation
 	 */
 	bool sync_pending;
+	/* The GPU may have written to its pages since they were last
+	 * invalidated in the CPU's caches
+	 */
+	bool gpu_wrote;
+	/* It was mapped with VM_BIND or shared with another device: writes to
+	 * it can't be seen, so gpu_wrote doesn't tell
+	 */
+	bool gpu_untracked;
 
 	/* Root GEM object we derive the dma_resv of in case this BO is not
 	 * shared between VMs.

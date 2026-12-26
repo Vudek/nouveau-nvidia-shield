@@ -98,4 +98,5 @@ nouveau_sgdma_populated(struct ttm_tt *ttm)
 	struct nouveau_sgdma_be *nvbe = (struct nouveau_sgdma_be *)ttm;
 
 	nvbe->nvbo->sync_pending = true;
+	nvbe->nvbo->gpu_wrote = false;
 }

@@ -848,6 +848,14 @@ nouveau_bo_sync_for_cpu(struct nouveau_bo *nvbo)
 	if (nvbo->force_coherent || !dma_dev_need_sync(drm->dev->dev))
 		return;
 
+	/* The caches hold nothing stale if the GPU didn't write. They may hold
+	 * CPU writes it wasn't given yet, which invalidating would discard.
+	 */
+	if (!nvbo->gpu_wrote && !nvbo->gpu_untracked &&
+	    !drm_gem_is_imported(&nvbo->bo.base))
+		return;
+	nvbo->gpu_wrote = false;
+
 	i = 0;
 	while (i < ttm_dma->num_pages) {
 		struct page *p = ttm_dma->pages[i];
@@ -1521,6 +1529,7 @@ nouveau_bo_move(struct ttm_buffer_object *bo, bool evict,
 			hop->flags = 0;
 			return -EMULTIHOP;
 		}
+		nvbo->gpu_wrote = true;
 		ret = nouveau_bo_move_m2mf(bo, evict, ctx,
 					   new_reg);
 	} else

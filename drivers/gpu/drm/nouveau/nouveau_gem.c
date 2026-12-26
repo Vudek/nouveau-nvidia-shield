@@ -766,6 +766,9 @@ validate_list(struct nouveau_channel *chan,
 			return ret;
 		}
 
+		if (b->write_domains)
+			nvbo->gpu_wrote = true;
+
 		if (b->write_domains && !b->read_domains)
 			ret = nouveau_bo_validate_write_only(nvbo, true, false);
 		else
@@ -1247,6 +1250,8 @@ nouveau_gem_ioctl_cpu_prep(struct drm_device *dev, void *data,
 	struct nouveau_bo *nvbo;
 	bool no_wait = !!(req->flags & NOUVEAU_GEM_CPU_PREP_NOWAIT);
 	bool write = !!(req->flags & NOUVEAU_GEM_CPU_PREP_WRITE);
+	enum dma_resv_usage usage = dma_resv_usage_rw(write);
+	unsigned long timeout = no_wait ? 0 : 30 * HZ;
 	long lret;
 	int ret;
 
@@ -1256,24 +1261,38 @@ nouveau_gem_ioctl_cpu_prep(struct drm_device *dev, void *data,
 	nvbo = nouveau_gem_object(gem);
 
 	/*
-	 * Reserve before waiting so that no new GPU write can be added between
-	 * the wait and the cache invalidate. The reservation lock protects the
-	 * backing pages from migration while nouveau_bo_sync_for_cpu() runs.
+	 * Wait without the reservation: VM_BIND BOs share theirs with the whole
+	 * address space, and holding it would stall every other submission, or
+	 * the job being waited for. Then recheck with it held, so that no new
+	 * GPU write can be added before the cache invalidate, and the backing
+	 * pages can't move during it.
 	 */
-	ret = ttm_bo_reserve(&nvbo->bo, true, false, NULL);
-	if (!ret) {
-		lret = dma_resv_wait_timeout(nvbo->bo.base.resv,
-					     dma_resv_usage_rw(write), true,
-					     no_wait ? 0 : 30 * HZ);
-		if (lret > 0) {
-			nouveau_bo_sync_for_cpu(nvbo);
-			ret = 0;
-		} else if (!lret) {
-			ret = -EBUSY;
-		} else {
-			ret = lret;
+	for (;;) {
+		bool idle;
+
+		lret = dma_resv_wait_timeout(nvbo->bo.base.resv, usage, true,
+					     timeout);
+		if (lret <= 0) {
+			ret = lret ? lret : -EBUSY;
+			break;
 		}
+
+		ret = ttm_bo_reserve(&nvbo->bo, true, no_wait, NULL);
+		if (ret)
+			break;
+
+		idle = dma_resv_test_signaled(nvbo->bo.base.resv, usage);
+		if (idle)
+			nouveau_bo_sync_for_cpu(nvbo);
 		ttm_bo_unreserve(&nvbo->bo);
+		if (idle)
+			break;
+
+		if (no_wait) {
+			ret = -EBUSY;
+			break;
+		}
+		timeout = lret;
 	}
 
 	drm_gem_object_put(gem);
