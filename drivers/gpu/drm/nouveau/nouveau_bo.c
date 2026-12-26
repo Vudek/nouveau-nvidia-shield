@@ -223,6 +223,24 @@ int nouveau_tegra_l2cache = 1;
 MODULE_PARM_DESC(tegra_l2cache, "Let the GPU's L2 cache GPU-private buffers on Tegra (default: 1, for new buffers)");
 module_param_named(tegra_l2cache, nouveau_tegra_l2cache, int, 0644);
 
+/*
+ * System memory gets 4 KiB GPU pages by default, so on Tegra the GPU's TLBs
+ * cover little of a large texture. Map large user buffers with big pages there.
+ * nouveau_ttm_init() asks TTM for chunks of that size, and nvkm maps those that
+ * aren't physically contiguous through the IOMMU.
+ */
+static unsigned int nouveau_tegra_bigpage = SZ_512K;
+MODULE_PARM_DESC(tegra_bigpage, "Tegra: smallest user buffer in bytes that gets big GPU pages (default: 512 KiB, 0: never, for new buffers)");
+module_param_named(tegra_bigpage, nouveau_tegra_bigpage, uint, 0644);
+
+static bool
+nouveau_bo_host_bigpage(struct nouveau_drm *drm, u64 size, bool internal)
+{
+	unsigned int min = READ_ONCE(nouveau_tegra_bigpage);
+
+	return drm->ttm.host_bigpage && !internal && min && size >= min;
+}
+
 struct nouveau_bo *
 nouveau_bo_alloc(struct nouveau_cli *cli, u64 *size, int *align, u32 domain,
 		 u32 tile_mode, u32 tile_flags, bool internal)
@@ -297,7 +315,9 @@ nouveau_bo_alloc(struct nouveau_cli *cli, u64 *size, int *align, u32 domain,
 			    (domain & NOUVEAU_GEM_DOMAIN_VRAM) && !vmm->page[i].vram)
 				continue;
 			if ((domain & NOUVEAU_GEM_DOMAIN_GART) &&
-			    (!vmm->page[i].host || vmm->page[i].shift > PAGE_SHIFT))
+			    (!vmm->page[i].host ||
+			     (vmm->page[i].shift > PAGE_SHIFT &&
+			      !nouveau_bo_host_bigpage(drm, *size, internal))))
 				continue;
 
 			/* Select this page size if it's the first that supports

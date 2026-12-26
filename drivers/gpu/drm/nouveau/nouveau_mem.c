@@ -119,7 +119,7 @@ nouveau_mem_host(struct ttm_resource *reg, struct ttm_tt *tt)
 	struct nouveau_drm *drm = mem->drm;
 	struct nvif_mmu *mmu = &drm->mmu;
 	struct nvif_mem_ram_v0 args = {};
-	u8 type;
+	u8 type, page = PAGE_SHIFT;
 	int ret;
 
 	if (!nouveau_drm_use_coherent_gpu_mapping(drm))
@@ -135,13 +135,16 @@ nouveau_mem_host(struct ttm_resource *reg, struct ttm_tt *tt)
 		mem->comp = 0;
 	}
 
-	if (tt->sg)
+	if (tt->sg) {
 		args.sgl = tt->sg->sgl;
-	else
+	} else {
 		args.dma = tt->dma_address;
+		if (mem->page > PAGE_SHIFT)
+			page = mem->page;
+	}
 
 	mutex_lock(&drm->client_mutex);
-	ret = nvif_mem_ctor_type(mmu, "ttmHostMem", mmu->mem, type, PAGE_SHIFT,
+	ret = nvif_mem_ctor_type(mmu, "ttmHostMem", mmu->mem, type, page,
 				 reg->size,
 				 &args, sizeof(args), &mem->mem);
 	mutex_unlock(&drm->client_mutex);

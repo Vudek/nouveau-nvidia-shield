@@ -110,6 +110,7 @@ nouveau_gart_manager_new(struct ttm_resource_manager *man,
 		return ret;
 
 	nouveau_mem(*res)->l2_ok = nvbo->l2_ok;
+	nouveau_mem(*res)->page = nvbo->page;
 	ttm_resource_init(bo, place, *res);
 	(*res)->start = 0;
 	return 0;
@@ -266,6 +267,7 @@ nouveau_ttm_init(struct nouveau_drm *drm)
 	struct nvkm_pci *pci = device->pci;
 	struct nvif_mmu *mmu = &drm->client.mmu;
 	struct drm_device *dev = drm->dev;
+	unsigned int alloc_flags = 0;
 	int typei, ret;
 
 	ret = nouveau_ttm_init_host(drm, 0);
@@ -300,9 +302,26 @@ nouveau_ttm_init(struct nouveau_drm *drm)
 		drm->agp.cma = pci->agp.cma;
 	}
 
+	/*
+	 * Big GPU pages need an IOMMU for blocks that aren't physically
+	 * contiguous. Ask TTM for chunks of that size, so that this is rare.
+	 */
+	if (drm->client.device.info.platform == NV_DEVICE_INFO_V0_SOC &&
+	    device->func->tegra) {
+		struct nvkm_device_tegra *tdev = device->func->tegra(device);
+
+		drm->ttm.host_bigpage = tdev && tdev->iommu.domain &&
+					tdev->iommu.pgshift == PAGE_SHIFT &&
+					device->fb &&
+					device->fb->page > PAGE_SHIFT;
+		if (drm->ttm.host_bigpage)
+			alloc_flags |= TTM_ALLOCATION_POOL_BENEFICIAL_ORDER(device->fb->page - PAGE_SHIFT);
+	}
+
 	ret = ttm_device_init(&drm->ttm.bdev, &nouveau_bo_driver, drm->dev->dev,
 				  dev->anon_inode->i_mapping,
 				  dev->vma_offset_manager,
+				  alloc_flags |
 				  (drm_need_swiotlb(drm->client.mmu.dmabits) ?
 				   TTM_ALLOCATION_POOL_USE_DMA_ALLOC : 0) |
 				  (drm->client.mmu.dmabits <= 32 ?
