@@ -698,7 +698,9 @@ nouveau_bo_unmap(struct nouveau_bo *nvbo)
 
 	ttm_bo_kunmap(&nvbo->kmap);
 	nvbo->kmap_persistent = false;
-	nvbo->cpu_kmapped = false;
+	nvbo->cpu_kmapped = nvbo->vmap_count;
+	/* What was written through it may still be in the caches */
+	nvbo->sync_pending = true;
 }
 
 /* Clean the CPU's caches over pages first to last of the BO, for the GPU */

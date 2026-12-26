@@ -36,6 +36,8 @@ struct nouveau_bo {
 	 * temporary validation mapping
 	 */
 	bool kmap_persistent;
+	/* Mappings of it made with nouveau_gem_object_vmap() */
+	unsigned int vmap_count;
 	/* Userspace faulted a mapping of it in since the last sync, and may
 	 * have written through it: to pages dirty_first to dirty_last
 	 */
