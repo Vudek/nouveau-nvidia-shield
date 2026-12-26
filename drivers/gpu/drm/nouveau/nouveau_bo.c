@@ -257,7 +257,8 @@ nouveau_bo_comp_allowed(struct nouveau_cli *cli)
 	if (cli->device.info.platform != NV_DEVICE_INFO_V0_SOC)
 		return true;
 
-	return !nouveau_cli_uvmm(cli) &&
+	/* Compression happens in the L2 */
+	return nouveau_bo_l2_allowed(cli) &&
 	       cli->mmu.type[drm->ttm.type_ncoh[1]].type & NVIF_MEM_COMP;
 }
 

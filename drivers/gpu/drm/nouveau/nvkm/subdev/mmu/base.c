@@ -283,7 +283,8 @@ nvkm_mmu_host(struct nvkm_mmu *mmu)
 	int heap;
 
 	/* Without VRAM the LTC only has tags if it can compress system memory */
-	if (type && !device->fb->ram && device->ltc && device->ltc->num_tags)
+	if (type && device->fb && !device->fb->ram &&
+	    device->ltc && device->ltc->num_tags)
 		type |= NVKM_MEM_COMP;
 
 	/* Non-mappable system memory. */

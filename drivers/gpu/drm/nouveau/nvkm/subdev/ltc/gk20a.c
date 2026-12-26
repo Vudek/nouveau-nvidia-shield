@@ -7,9 +7,11 @@
 
 #include <core/mm.h>
 #include <subdev/fb.h>
+#include <subdev/timer.h>
 
 #include <linux/dma-mapping.h>
 #include <linux/moduleparam.h>
+#include <linux/mutex.h>
 #include <linux/sysfs.h>
 
 bool nvkm_gk20a_comp;
@@ -28,15 +30,20 @@ module_param_named(tegra_comp, nvkm_gk20a_comp, bool, 0400);
 #define GK20A_LTC_GUARD		SZ_64K
 #define GK20A_LTC_GUARD_FILL	0xa5
 
+/* Keeps the tags from being freed while the check reads them */
+static DEFINE_MUTEX(gk20a_ltc_check_mutex);
 static struct nvkm_ltc *gk20a_ltc_checked;
 
 static int
 gk20a_ltc_check_get(char *buf, const struct kernel_param *kp)
 {
-	struct nvkm_ltc *ltc = READ_ONCE(gk20a_ltc_checked);
+	struct nvkm_ltc *ltc;
 	const u8 *low, *store, *high;
 	u32 size, used, bad = 0, i;
 
+	guard(mutex)(&gk20a_ltc_check_mutex);
+
+	ltc = gk20a_ltc_checked;
 	if (!ltc)
 		return sysfs_emit(buf, "off\n");
 
@@ -72,6 +79,10 @@ gk20a_ltc_oneinit(struct nvkm_ltc *ltc)
 	u64 base;
 	int ret;
 
+	/* nouveau.config can turn it off, and it manages the tags */
+	if (!fb)
+		return -ENODEV;
+
 	ret = gf100_ltc_oneinit(ltc);
 	if (ret || !nvkm_gk20a_comp)
 		return ret;
@@ -95,7 +106,9 @@ gk20a_ltc_oneinit(struct nvkm_ltc *ltc)
 	base = DIV_ROUND_UP_ULL((u64)ltc->tag_dma + GK20A_LTC_GUARD, align);
 	ltc->tag_base = base;
 	ltc->num_tags = GK20A_LTC_TAGS;
-	WRITE_ONCE(gk20a_ltc_checked, ltc);
+
+	scoped_guard(mutex, &gk20a_ltc_check_mutex)
+		gk20a_ltc_checked = ltc;
 
 	/* NVIDIA's driver doesn't use tag line 0 either */
 	nvkm_mm_fini(&fb->tags.mm);
@@ -106,10 +119,54 @@ static void
 gk20a_ltc_dtor(struct nvkm_ltc *ltc)
 {
 	if (ltc->tag_cpu) {
-		WRITE_ONCE(gk20a_ltc_checked, NULL);
+		scoped_guard(mutex, &gk20a_ltc_check_mutex)
+			gk20a_ltc_checked = NULL;
+
 		dma_free_coherent(ltc->subdev.device->dev, ltc->tag_size,
 				  ltc->tag_cpu, ltc->tag_dma);
 	}
+}
+
+#define GK20A_LTC_CBC_INVALIDATE	0x00000002
+#define GK20A_LTC_CBC_CLEAR		0x00000004
+
+/* Like cbc_ctrl() in NVIDIA's driver: set the bit, each slice clears its own */
+static void
+gk20a_ltc_cbc_start(struct nvkm_ltc *ltc, u32 op, u32 start, u32 limit)
+{
+	struct nvkm_device *device = ltc->subdev.device;
+
+	nvkm_wr32(device, 0x17e8cc, start & 0x1ffff);
+	nvkm_wr32(device, 0x17e8d0, limit & 0x1ffff);
+	nvkm_mask(device, 0x17e8c8, op, op);
+}
+
+static void
+gk20a_ltc_cbc_wait_op(struct nvkm_ltc *ltc, u32 op)
+{
+	struct nvkm_device *device = ltc->subdev.device;
+	int c, s;
+
+	for (c = 0; c < ltc->ltc_nr; c++) {
+		for (s = 0; s < ltc->lts_nr; s++) {
+			const u32 addr = 0x1410c8 + c * 0x2000 + s * 0x400;
+
+			if (nvkm_msec(device, 2000,
+				      if (!(nvkm_rd32(device, addr) & op))
+					      break;
+				      usleep_range(1, 2);
+				      ) < 0)
+				nvkm_error(&ltc->subdev,
+					   "compression tag operation %x timed out\n",
+					   op);
+		}
+	}
+}
+
+static void
+gk20a_ltc_cbc_wait(struct nvkm_ltc *ltc)
+{
+	gk20a_ltc_cbc_wait_op(ltc, GK20A_LTC_CBC_CLEAR);
 }
 
 static void
@@ -125,10 +182,8 @@ gk20a_ltc_init(struct nvkm_ltc *ltc)
 	nvkm_mask(device, 0x17e820, 0x00300000, 0x00000000);
 
 	/* Drop tags that are cached from before */
-	nvkm_wr32(device, 0x17e8cc, 0);
-	nvkm_wr32(device, 0x17e8d0, ltc->num_tags - 1);
-	nvkm_wr32(device, 0x17e8c8, 0x00000002);
-	gf100_ltc_cbc_wait(ltc);
+	gk20a_ltc_cbc_start(ltc, GK20A_LTC_CBC_INVALIDATE, 0, ltc->num_tags - 1);
+	gk20a_ltc_cbc_wait_op(ltc, GK20A_LTC_CBC_INVALIDATE);
 }
 
 static void
@@ -140,7 +195,7 @@ gk20a_ltc_cbc_clear(struct nvkm_ltc *ltc, u32 start, u32 limit)
 	 */
 	if (nvkm_ltc_drain(ltc))
 		nvkm_error(&ltc->subdev, "flush before clearing tags failed\n");
-	gf100_ltc_cbc_clear(ltc, start, limit);
+	gk20a_ltc_cbc_start(ltc, GK20A_LTC_CBC_CLEAR, start, limit);
 }
 
 static const struct nvkm_ltc_func
@@ -150,7 +205,7 @@ gk20a_ltc = {
 	.init = gk20a_ltc_init,
 	.intr = gf100_ltc_intr,
 	.cbc_clear = gk20a_ltc_cbc_clear,
-	.cbc_wait = gf100_ltc_cbc_wait,
+	.cbc_wait = gk20a_ltc_cbc_wait,
 	.zbc_color = 16,
 	.zbc_depth = 16,
 	.zbc_clear_color = gf100_ltc_zbc_clear_color,
