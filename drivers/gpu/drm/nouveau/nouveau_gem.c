@@ -486,8 +486,15 @@ nouveau_gem_new(struct nouveau_cli *cli, u64 size, int align, uint32_t domain,
 		domain |= NOUVEAU_GEM_DOMAIN_CPU;
 
 	if ((domain & NOUVEAU_GEM_DOMAIN_VRAM) && nouveau_gem_vram_is_gart(drm)) {
+		/*
+		 * Without the L2, userspace would upload through GPU copies
+		 * for nothing.
+		 */
+		if (!nouveau_bo_l2_allowed(cli))
+			return -ENOMEM;
+
 		domain = nouveau_gem_vram_to_gart(domain);
-		l2_ok = nouveau_bo_l2_allowed(cli);
+		l2_ok = true;
 	}
 
 	nvbo = nouveau_bo_alloc(cli, &size, &align, domain, tile_mode,
