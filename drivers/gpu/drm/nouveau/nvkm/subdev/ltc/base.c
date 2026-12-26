@@ -136,6 +136,8 @@ nvkm_ltc_dtor(struct nvkm_subdev *subdev)
 {
 	struct nvkm_ltc *ltc = nvkm_ltc(subdev);
 	nvkm_memory_unref(&ltc->tag_ram);
+	if (ltc->func->dtor)
+		ltc->func->dtor(ltc);
 	mutex_destroy(&ltc->mutex);
 	return ltc;
 }

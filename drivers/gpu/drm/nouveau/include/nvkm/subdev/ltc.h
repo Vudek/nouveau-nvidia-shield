@@ -19,6 +19,9 @@ struct nvkm_ltc {
 	u32 num_tags;
 	u32 tag_base;
 	struct nvkm_memory *tag_ram;
+	void *tag_cpu; /* in system memory, for GK20A */
+	dma_addr_t tag_dma;
+	u32 tag_size;
 
 	int zbc_color_min;
 	int zbc_color_max;
@@ -39,8 +42,11 @@ void nvkm_ltc_invalidate(struct nvkm_ltc *);
 void nvkm_ltc_flush(struct nvkm_ltc *);
 int nvkm_ltc_drain(struct nvkm_ltc *);
 
+extern bool nvkm_gk20a_comp;
+
 int gf100_ltc_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_ltc **);
 int gk104_ltc_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_ltc **);
+int gk20a_ltc_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_ltc **);
 int gm107_ltc_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_ltc **);
 int gm200_ltc_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_ltc **);
 int gp100_ltc_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_ltc **);

@@ -26,6 +26,7 @@
 
 #include <subdev/bar.h>
 #include <subdev/fb.h>
+#include <subdev/ltc.h>
 
 #include <nvif/if500d.h>
 #include <nvif/if900d.h>
@@ -281,6 +282,10 @@ nvkm_mmu_host(struct nvkm_mmu *mmu)
 	u8 type = NVKM_MEM_KIND * !!mmu->func->kind_sys;
 	int heap;
 
+	/* Without VRAM the LTC only has tags if it can compress system memory */
+	if (type && !device->fb->ram && device->ltc && device->ltc->num_tags)
+		type |= NVKM_MEM_COMP;
+
 	/* Non-mappable system memory. */
 	heap = nvkm_mmu_heap(mmu, NVKM_MEM_HOST, ~0ULL);
 	nvkm_mmu_type(mmu, heap, type);
@@ -293,7 +298,7 @@ nvkm_mmu_host(struct nvkm_mmu *mmu)
 	 */
 	type |= NVKM_MEM_MAPPABLE;
 	if (!device->bar || device->bar->iomap_uncached)
-		nvkm_mmu_type(mmu, heap, type & ~NVKM_MEM_KIND);
+		nvkm_mmu_type(mmu, heap, type & ~(NVKM_MEM_KIND | NVKM_MEM_COMP));
 	else
 		nvkm_mmu_type(mmu, heap, type);
 
@@ -305,7 +310,7 @@ nvkm_mmu_host(struct nvkm_mmu *mmu)
 	 */
 	type |= NVKM_MEM_COHERENT;
 	if (device->func->cpu_coherent)
-		nvkm_mmu_type(mmu, heap, type & ~NVKM_MEM_KIND);
+		nvkm_mmu_type(mmu, heap, type & ~(NVKM_MEM_KIND | NVKM_MEM_COMP));
 
 	/* Uncached system memory. */
 	nvkm_mmu_type(mmu, heap, type |= NVKM_MEM_UNCACHED);
