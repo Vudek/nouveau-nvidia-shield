@@ -358,6 +358,7 @@ static int gk20a_devfreq_get_dev_status(struct device *dev,
 		/* No total time would ask for the highest frequency. */
 		status->busy_time = 0;
 		status->total_time = NSEC_PER_MSEC;
+		gdevfreq->load = 0;
 		return 0;
 	}
 
