@@ -92,9 +92,12 @@ int nouveau_gem_prime_pin(struct drm_gem_object *obj)
 	/* pin buffer into GTT */
 	ret = nouveau_bo_pin_locked(nvbo, NOUVEAU_GEM_DOMAIN_GART, false);
 	if (ret)
-		ret = -EINVAL;
+		return -EINVAL;
 
-	return ret;
+	/* The importer may write to it */
+	nvbo->gpu_untracked = true;
+
+	return 0;
 }
 
 void nouveau_gem_prime_unpin(struct drm_gem_object *obj)

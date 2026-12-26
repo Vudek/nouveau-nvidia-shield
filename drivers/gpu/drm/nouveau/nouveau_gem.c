@@ -766,6 +766,9 @@ validate_list(struct nouveau_channel *chan,
 			return ret;
 		}
 
+		if (b->write_domains)
+			nvbo->gpu_wrote = true;
+
 		if (b->write_domains && !b->read_domains)
 			ret = nouveau_bo_validate_write_only(nvbo, true, false);
 		else
