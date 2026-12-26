@@ -325,8 +325,11 @@ gk20a_pllg_program_mnp(struct gk20a_clk *clk, const struct gk20a_pll *pll)
 	gk20a_pllg_write_mnp(clk, pll);
 
 	ret = gk20a_pllg_enable(clk);
-	if (ret)
+	if (ret) {
+		/* An enabled PLL would get a slide and stay in bypass. */
+		gk20a_pllg_disable(clk);
 		return ret;
+	}
 
 	/* restore out divider 1:1 */
 	udelay(2);
