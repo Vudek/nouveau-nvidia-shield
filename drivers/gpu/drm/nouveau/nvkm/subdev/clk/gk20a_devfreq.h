@@ -13,6 +13,7 @@ void gk20a_devfreq_fini(struct nvkm_device *device);
 
 int gk20a_devfreq_resume(struct device *dev);
 int gk20a_devfreq_suspend(struct device *dev);
+void gk20a_devfreq_busy(struct device *dev);
 #else
 static inline int gk20a_devfreq_init(struct nvkm_clk *base, struct gk20a_devfreq **devfreq)
 {
@@ -22,6 +23,7 @@ static inline int gk20a_devfreq_init(struct nvkm_clk *base, struct gk20a_devfreq
 static inline void gk20a_devfreq_fini(struct nvkm_device *device) {}
 static inline int gk20a_devfreq_resume(struct device dev) { return 0; }
 static inline int gk20a_devfreq_suspend(struct device *dev) { return 0; }
+static inline void gk20a_devfreq_busy(struct device *dev) {}
 #endif /* CONFIG_PM_DEVFREQ */
 
 #endif /* __GK20A_DEVFREQ_H__ */
