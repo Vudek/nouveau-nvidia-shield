@@ -190,6 +190,37 @@ static bool gk20a_gating = true;
 MODULE_PARM_DESC(gk20a_gating, "Gate the clocks of idle GK20A graphics units (default: true)");
 module_param_named(gk20a_gating, gk20a_gating, bool, 0444);
 
+static bool gk20a_zcull;
+MODULE_PARM_DESC(tegra_zcull, "Let userspace use ZCULL on GK20A, experimental (default: false)");
+module_param_named(tegra_zcull, gk20a_zcull, bool, 0400);
+
+/* The values that aren't read from registers are the same as in nvgpu. */
+static void
+gk20a_gr_init_zcull_info(struct gf100_gr *gr)
+{
+	struct nvkm_device *device = gr->base.engine.subdev.device;
+	struct nvkm_gr_zcull_info *info = &gr->base.zcull_info;
+	const u32 banks = (nvkm_rd32(device, 0x502608) >> 16) & 0x1f;
+	const u32 aliquots = nvkm_rd32(device, 0x500920) & 0xffff;
+
+	if (!gr->size_zcull || !banks || !aliquots)
+		return;
+
+	info->width_align_pixels = gr->tpc_total * 16;
+	info->height_align_pixels = 32;
+	info->pixel_squares_by_aliquots = banks * 16 * 16;
+	info->aliquot_total = aliquots;
+	info->zcull_region_byte_multiplier = gr->gpc_nr * 32;
+	info->zcull_region_header_size = 32;
+	info->zcull_subregion_header_size = 192;
+	info->subregion_count = 16;
+	info->subregion_width_align_pixels = gr->tpc_total * 16;
+	info->subregion_height_align_pixels = 64;
+	info->ctxsw_size = gr->size_zcull;
+	info->ctxsw_align = 0x1000;
+	gr->base.has_zcull_info = true;
+}
+
 int
 gk20a_gr_init(struct gf100_gr *gr)
 {
@@ -264,8 +295,14 @@ gk20a_gr_init(struct gf100_gr *gr)
 	gf100_gr_zbc_init(gr);
 
 	ret = gf100_gr_init_ctxctl(gr);
-	if (ret || !gating)
+	if (ret)
 		return ret;
+
+	if (gk20a_zcull && device->chipset == 0xea)
+		gk20a_gr_init_zcull_info(gr);
+
+	if (!gating)
+		return 0;
 
 	/*
 	 * Keep GR running until FECS is ready. Allow engine clock gating
