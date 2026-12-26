@@ -87,4 +87,5 @@ gk20a_grctx = {
 	.tpc_nr = gf100_grctx_generate_tpc_nr,
 	.rop_mapping = gf117_grctx_generate_rop_mapping,
 	.alpha_beta_tables = gk104_grctx_generate_alpha_beta_tables,
+	.r419f78 = gk110_grctx_generate_r419f78,
 };
