@@ -52,6 +52,7 @@ struct nouveau_fence_chan {
 	u32 context;
 	char name[32];
 
+	struct device *rpm_dev;
 	struct work_struct uevent_work;
 	struct nvif_event event;
 	struct nvif_chan *nchan;
@@ -75,6 +76,7 @@ struct nouveau_fence_priv {
 void nouveau_fence_context_new(struct nouveau_channel *, struct nouveau_fence_chan *);
 void nouveau_fence_context_del(struct nouveau_fence_chan *);
 void nouveau_fence_context_free(struct nouveau_fence_chan *);
+void nouveau_fence_context_idle(struct nouveau_channel *);
 void nouveau_fence_context_kill(struct nouveau_fence_chan *, int error);
 
 int nouveau_fence_wait_arm(struct nvif_chan *nchan);
