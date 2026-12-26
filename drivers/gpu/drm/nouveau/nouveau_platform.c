@@ -94,6 +94,12 @@ static const struct of_device_id nouveau_platform_match[] = {
 MODULE_DEVICE_TABLE(of, nouveau_platform_match);
 #endif
 
+/* The GPU supply must not change any more when the PMIC turns the system off. */
+static void nouveau_platform_shutdown(struct platform_device *pdev)
+{
+	gk20a_devfreq_suspend(&pdev->dev);
+}
+
 struct platform_driver nouveau_platform_driver = {
 	.driver = {
 		.name = "nouveau",
@@ -104,4 +110,5 @@ struct platform_driver nouveau_platform_driver = {
 	},
 	.probe = nouveau_platform_probe,
 	.remove = nouveau_platform_remove,
+	.shutdown = nouveau_platform_shutdown,
 };
