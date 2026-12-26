@@ -108,7 +108,7 @@ MODULE_PARM_DESC(atomic, "Expose atomic ioctl (default: disabled)");
 static int nouveau_atomic = 0;
 module_param_named(atomic, nouveau_atomic, int, 0400);
 
-MODULE_PARM_DESC(runpm, "disable (0), force enable (1), optimus only default (-1)");
+MODULE_PARM_DESC(runpm, "disable (0), force enable (1), optimus only default (-1). GK20A: only with 1, experimental");
 int nouveau_runtime_pm = -1;
 module_param_named(runpm, nouveau_runtime_pm, int, 0400);
 
@@ -1549,6 +1549,10 @@ nouveau_platform_device_create(const struct nvkm_device_tegra_func *func,
 	err = nvkm_device_tegra_new(func, pdev, nouveau_config, nouveau_debug, pdevice);
 	if (err)
 		goto err_free;
+
+	/* The supply needs to work after a power cycle, so only do it on request. */
+	if (nouveau_runtime_pm != 1)
+		(*pdevice)->func->tegra(*pdevice)->can_power_off = false;
 
 	drm = nouveau_drm_device_new(&driver_platform, &pdev->dev, *pdevice);
 	if (IS_ERR(drm)) {
