@@ -36,6 +36,8 @@
 #include "nouveau_dma.h"
 #include "nouveau_fence.h"
 
+#include <subdev/clk/gk20a_devfreq.h>
+
 static const struct dma_fence_ops nouveau_fence_ops_uevent;
 static const struct dma_fence_ops nouveau_fence_ops_legacy;
 
@@ -313,7 +315,8 @@ nouveau_fence_emit(struct nouveau_fence *fence)
 {
 	struct nouveau_channel *chan = unrcu_pointer(fence->channel);
 	struct nouveau_fence_chan *fctx = chan->fence;
-	struct nouveau_fence_priv *priv = (void*)chan->cli->drm->fence;
+	struct nouveau_drm *drm = chan->cli->drm;
+	struct nouveau_fence_priv *priv = (void*)drm->fence;
 	int ret;
 
 	fence->timeout  = jiffies + (15 * HZ);
@@ -346,6 +349,9 @@ nouveau_fence_emit(struct nouveau_fence *fence)
 		/* Drop the reference in time even if nobody waits. */
 		if (fctx->rpm_dev)
 			dma_fence_enable_sw_signaling(&fence->base);
+
+		if (drm->nvkm->func->tegra)
+			gk20a_devfreq_busy(drm->dev->dev);
 	}
 
 	return ret;
