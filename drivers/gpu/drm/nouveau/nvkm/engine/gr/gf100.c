@@ -342,8 +342,14 @@ gf100_gr_chan_bind(struct nvkm_object *object, struct nvkm_gpuobj *parent,
 		nvkm_wo32(*pgpuobj, 0x10, chan->mmio_nr / 2);
 		nvkm_wo32(*pgpuobj, 0x14, lower_32_bits(chan->mmio_vma->addr));
 		nvkm_wo32(*pgpuobj, 0x18, upper_32_bits(chan->mmio_vma->addr));
-		nvkm_wo32(*pgpuobj, 0x1c, 1);
-		nvkm_wo32(*pgpuobj, 0x20, 0);
+		if (chan->zcull_vma) {
+			/* Save and restore the ZCULL RAM */
+			nvkm_wo32(*pgpuobj, 0x1c, 2);
+			nvkm_wo32(*pgpuobj, 0x20, chan->zcull_vma->addr >> 8);
+		} else {
+			nvkm_wo32(*pgpuobj, 0x1c, 1);
+			nvkm_wo32(*pgpuobj, 0x20, 0);
+		}
 		nvkm_wo32(*pgpuobj, 0x28, 0);
 		nvkm_wo32(*pgpuobj, 0x2c, 0);
 	}
@@ -358,6 +364,9 @@ gf100_gr_chan_dtor(struct nvkm_object *object)
 
 	nvkm_vmm_put(chan->vmm, &chan->mmio_vma);
 	nvkm_memory_unref(&chan->mmio);
+
+	nvkm_vmm_put(chan->vmm, &chan->zcull_vma);
+	nvkm_memory_unref(&chan->zcull);
 
 	nvkm_vmm_put(chan->vmm, &chan->attrib_cb);
 	nvkm_vmm_put(chan->vmm, &chan->unknown);
@@ -448,6 +457,26 @@ gf100_gr_chan_new(struct nvkm_gr *base, struct nvkm_chan *fifoch,
 		}
 	}
 	mutex_unlock(&gr->fecs.mutex);
+
+	/* Allocate a buffer that FECS saves the ZCULL RAM to. */
+	if (gr->base.has_zcull_info) {
+		ret = nvkm_memory_new(device, NVKM_MEM_TARGET_INST,
+				      gr->base.zcull_info.ctxsw_size,
+				      gr->base.zcull_info.ctxsw_align, true,
+				      &chan->zcull);
+		if (ret)
+			return ret;
+
+		ret = nvkm_vmm_get(chan->vmm, 12, nvkm_memory_size(chan->zcull),
+				   &chan->zcull_vma);
+		if (ret)
+			return ret;
+
+		ret = nvkm_memory_map(chan->zcull, 0, chan->vmm, chan->zcull_vma,
+				      NULL, 0);
+		if (ret)
+			return ret;
+	}
 
 	/* allocate memory for a "mmio list" buffer that's used by the HUB
 	 * fuc to modify some per-context register settings on first load

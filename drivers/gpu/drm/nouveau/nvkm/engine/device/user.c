@@ -37,6 +37,8 @@
 struct nvkm_udevice {
 	struct nvkm_object object;
 	struct nvkm_device *device;
+	/* Holds a reference in device->refcount. Protected by device->mutex. */
+	bool active;
 };
 
 static int
@@ -225,13 +227,17 @@ nvkm_udevice_fini(struct nvkm_object *object, enum nvkm_suspend_state suspend)
 	int ret = 0;
 
 	mutex_lock(&device->mutex);
-	if (!--device->refcount) {
+	if (!udev->active)
+		goto done;
+
+	if (device->refcount == 1) {
 		ret = nvkm_device_fini(device, suspend);
-		if (ret && suspend) {
-			device->refcount++;
+		if (ret && suspend)
 			goto done;
-		}
 	}
+
+	device->refcount--;
+	udev->active = false;
 
 done:
 	mutex_unlock(&device->mutex);
@@ -246,13 +252,17 @@ nvkm_udevice_init(struct nvkm_object *object)
 	int ret = 0;
 
 	mutex_lock(&device->mutex);
-	if (!device->refcount++) {
+	if (udev->active)
+		goto done;
+
+	if (!device->refcount) {
 		ret = nvkm_device_init(device);
-		if (ret) {
-			device->refcount--;
+		if (ret)
 			goto done;
-		}
 	}
+
+	device->refcount++;
+	udev->active = true;
 
 done:
 	mutex_unlock(&device->mutex);

@@ -69,7 +69,7 @@ nouveau_debugfs_strap_peek(struct seq_file *m, void *data)
 }
 
 static int
-nouveau_debugfs_pstate_get(struct seq_file *m, void *data)
+nouveau_debugfs_pstate_info(struct seq_file *m)
 {
 	struct drm_device *drm = m->private;
 	struct nouveau_debugfs *debugfs = nouveau_debugfs(drm);
@@ -136,6 +136,23 @@ nouveau_debugfs_pstate_get(struct seq_file *m, void *data)
 	}
 
 	return 0;
+}
+
+static int
+nouveau_debugfs_pstate_get(struct seq_file *m, void *data)
+{
+	struct drm_device *drm = m->private;
+	int ret;
+
+	ret = pm_runtime_get_sync(drm->dev);
+	if (ret < 0 && ret != -EACCES) {
+		pm_runtime_put_autosuspend(drm->dev);
+		return ret;
+	}
+
+	ret = nouveau_debugfs_pstate_info(m);
+	pm_runtime_put_autosuspend(drm->dev);
+	return ret;
 }
 
 static ssize_t

@@ -118,10 +118,16 @@ void
 nouveau_job_done(struct nouveau_job *job)
 {
 	struct nouveau_sched *sched = job->sched;
+	bool submitted;
 
 	spin_lock(&sched->job.list.lock);
+	submitted = !list_empty(&job->entry);
 	list_del(&job->entry);
 	spin_unlock(&sched->job.list.lock);
+
+	/* A job that failed to submit has not taken the reference. */
+	if (submitted && job->cli->drm->rpm_dev)
+		pm_runtime_put_autosuspend(job->cli->drm->rpm_dev);
 
 	wake_up(&sched->job.wq);
 }
@@ -307,6 +313,10 @@ nouveau_job_submit(struct nouveau_job *job)
 	spin_lock(&sched->job.list.lock);
 	list_add(&job->entry, &sched->job.list.head);
 	spin_unlock(&sched->job.list.lock);
+
+	/* The job can outlive the ioctl, which holds a reference now. */
+	if (job->cli->drm->rpm_dev)
+		pm_runtime_get_noresume(job->cli->drm->rpm_dev);
 
 	drm_sched_job_arm(&job->base);
 	job->done_fence = dma_fence_get(&job->base.s_fence->finished);
@@ -495,6 +505,14 @@ nouveau_sched_job_list_empty(struct nouveau_sched *sched)
 	spin_unlock(&sched->job.list.lock);
 
 	return empty;
+}
+
+/* Return the jiffies left, or 0 if jobs are still pending. */
+long
+nouveau_sched_wait_idle(struct nouveau_sched *sched, long timeout)
+{
+	return wait_event_timeout(sched->job.wq,
+				  nouveau_sched_job_list_empty(sched), timeout);
 }
 
 static void
