@@ -32,6 +32,70 @@ module_param_named(tegra_comp, gk20a_ltc_comp, bool, 0400);
 #define GK20A_LTC_GUARD		SZ_64K
 #define GK20A_LTC_GUARD_FILL	0xa5
 
+#define GK20A_LTC_CBC_CLEAN		0x00000001
+#define GK20A_LTC_CBC_INVALIDATE	0x00000002
+#define GK20A_LTC_CBC_CLEAR		0x00000004
+
+/* Like cbc_ctrl() in NVIDIA's driver: set the bit, each slice clears its own */
+static void
+gk20a_ltc_cbc_start(struct nvkm_ltc *ltc, u32 op, u32 start, u32 limit)
+{
+	struct nvkm_device *device = ltc->subdev.device;
+
+	nvkm_wr32(device, 0x17e8cc, start & 0x1ffff);
+	nvkm_wr32(device, 0x17e8d0, limit & 0x1ffff);
+	nvkm_mask(device, 0x17e8c8, op, op);
+}
+
+static int
+gk20a_ltc_cbc_wait_op(struct nvkm_ltc *ltc, u32 op)
+{
+	struct nvkm_device *device = ltc->subdev.device;
+	int c, s, ret = 0;
+
+	for (c = 0; c < ltc->ltc_nr; c++) {
+		for (s = 0; s < ltc->lts_nr; s++) {
+			const u32 addr = 0x1410c8 + c * 0x2000 + s * 0x400;
+
+			if (nvkm_msec(device, 2000,
+				      _warn = false;
+				      if (!(nvkm_rd32(device, addr) & op))
+					      break;
+				      usleep_range(1, 2);
+				      ) < 0) {
+				nvkm_error(&ltc->subdev,
+					   "compression tag operation %x timed out\n",
+					   op);
+				ret = -ETIMEDOUT;
+			}
+		}
+	}
+	return ret;
+}
+
+/*
+ * Write back the L2 first, since that can change tags. Then the tags, and what
+ * they left in the L2. The caller holds ltc->mutex. If the GPU is off, this was
+ * done when it stopped.
+ */
+static int
+gk20a_ltc_write_back(struct nvkm_ltc *ltc)
+{
+	int ret, err;
+
+	ret = nvkm_ltc_drain(ltc);
+
+	/* The GPU can't be turned off while this is held */
+	scoped_guard(mutex, &ltc->cache_lock) {
+		if (ltc->off)
+			return ret;
+		gk20a_ltc_cbc_start(ltc, GK20A_LTC_CBC_CLEAN, 0, ltc->num_tags - 1);
+		err = gk20a_ltc_cbc_wait_op(ltc, GK20A_LTC_CBC_CLEAN);
+	}
+
+	return nvkm_ltc_drain(ltc) ?: err ?: ret;
+}
+
 /* Keeps the tags from being freed while the check reads them */
 static DEFINE_MUTEX(gk20a_ltc_check_mutex);
 static struct nvkm_ltc *gk20a_ltc_checked;
@@ -43,12 +107,17 @@ gk20a_ltc_check_get(char *buf, const struct kernel_param *kp)
 	struct nvkm_ltc *ltc;
 	const u8 *low, *store, *high;
 	u32 size, used, bad = 0, i;
+	int ret;
 
 	guard(mutex)(&gk20a_ltc_check_mutex);
 
 	ltc = gk20a_ltc_checked;
 	if (!ltc)
 		return sysfs_emit(buf, "%s\n", gk20a_ltc_no_tags);
+
+	/* The newest tags can still be in the GPU's caches */
+	scoped_guard(mutex, &ltc->mutex)
+		ret = gk20a_ltc_write_back(ltc);
 
 	size = ltc->tag_size - 2 * GK20A_LTC_GUARD;
 	low = ltc->tag_cpu;
@@ -63,8 +132,9 @@ gk20a_ltc_check_get(char *buf, const struct kernel_param *kp)
 	for (used = size; used && !store[used - 1]; used--)
 		;
 
-	return sysfs_emit(buf, "%s: %u guard bytes changed, %u of %u bytes used\n",
-			  bad ? "BAD" : "ok", bad, used, size);
+	return sysfs_emit(buf, "%s: %u guard bytes changed, %u of %u bytes used%s\n",
+			  bad ? "BAD" : "ok", bad, used, size,
+			  ret ? ", newest tags are missing: write-back failed" : "");
 }
 
 static const struct kernel_param_ops gk20a_ltc_check_ops = {
@@ -131,44 +201,6 @@ gk20a_ltc_dtor(struct nvkm_ltc *ltc)
 	}
 }
 
-#define GK20A_LTC_CBC_CLEAN		0x00000001
-#define GK20A_LTC_CBC_INVALIDATE	0x00000002
-#define GK20A_LTC_CBC_CLEAR		0x00000004
-
-/* Like cbc_ctrl() in NVIDIA's driver: set the bit, each slice clears its own */
-static void
-gk20a_ltc_cbc_start(struct nvkm_ltc *ltc, u32 op, u32 start, u32 limit)
-{
-	struct nvkm_device *device = ltc->subdev.device;
-
-	nvkm_wr32(device, 0x17e8cc, start & 0x1ffff);
-	nvkm_wr32(device, 0x17e8d0, limit & 0x1ffff);
-	nvkm_mask(device, 0x17e8c8, op, op);
-}
-
-static void
-gk20a_ltc_cbc_wait_op(struct nvkm_ltc *ltc, u32 op)
-{
-	struct nvkm_device *device = ltc->subdev.device;
-	int c, s;
-
-	for (c = 0; c < ltc->ltc_nr; c++) {
-		for (s = 0; s < ltc->lts_nr; s++) {
-			const u32 addr = 0x1410c8 + c * 0x2000 + s * 0x400;
-
-			if (nvkm_msec(device, 2000,
-				      _warn = false;
-				      if (!(nvkm_rd32(device, addr) & op))
-					      break;
-				      usleep_range(1, 2);
-				      ) < 0)
-				nvkm_error(&ltc->subdev,
-					   "compression tag operation %x timed out\n",
-					   op);
-		}
-	}
-}
-
 static void
 gk20a_ltc_cbc_wait(struct nvkm_ltc *ltc)
 {
@@ -192,24 +224,15 @@ gk20a_ltc_init(struct nvkm_ltc *ltc)
 	gk20a_ltc_cbc_wait_op(ltc, GK20A_LTC_CBC_INVALIDATE);
 }
 
-/*
- * The GPU can lose power now, and gk20a_ltc_init() drops cached tags. Write back
- * the L2 first, since that can change tags. Then the tags, and what they left in
- * the L2.
- */
+/* The GPU can lose power now, and gk20a_ltc_init() drops cached tags. */
 static void
 gk20a_ltc_fini(struct nvkm_ltc *ltc)
 {
-	int ret;
-
 	if (!ltc->num_tags)
 		return;
 
 	guard(mutex)(&ltc->mutex);
-	ret = nvkm_ltc_drain(ltc);
-	gk20a_ltc_cbc_start(ltc, GK20A_LTC_CBC_CLEAN, 0, ltc->num_tags - 1);
-	gk20a_ltc_cbc_wait_op(ltc, GK20A_LTC_CBC_CLEAN);
-	if (nvkm_ltc_drain(ltc) || ret)
+	if (gk20a_ltc_write_back(ltc))
 		nvkm_error(&ltc->subdev, "failed to write back compressed buffers\n");
 }
 
