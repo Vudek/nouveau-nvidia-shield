@@ -34,8 +34,11 @@ nvkm_ltc_tags_clear(struct nvkm_device *device, u32 first, u32 count)
 	BUG_ON((first > limit) || (limit >= ltc->num_tags));
 
 	mutex_lock(&ltc->mutex);
-	ltc->func->cbc_clear(ltc, first, limit);
-	ltc->func->cbc_wait(ltc);
+	/* Buffers with tags are only mapped while the GPU is kept on. */
+	if (!WARN_ON(ltc->off)) {
+		ltc->func->cbc_clear(ltc, first, limit);
+		ltc->func->cbc_wait(ltc);
+	}
 	mutex_unlock(&ltc->mutex);
 }
 
@@ -157,8 +160,11 @@ nvkm_ltc_fini(struct nvkm_subdev *subdev, enum nvkm_suspend_state suspend)
 	if (!subdev->device->func->tegra)
 		return 0;
 
-	mutex_lock(&ltc->cache_lock);
 	/* This also runs before the first init. */
+	if (subdev->use.enabled && ltc->func->fini)
+		ltc->func->fini(ltc);
+
+	mutex_lock(&ltc->cache_lock);
 	if (subdev->use.enabled && ltc->func->flush && ltc->func->invalidate)
 		ret = nvkm_ltc_drain_locked(ltc);
 	ltc->off = true;
@@ -175,6 +181,8 @@ nvkm_ltc_dtor(struct nvkm_subdev *subdev)
 {
 	struct nvkm_ltc *ltc = nvkm_ltc(subdev);
 	nvkm_memory_unref(&ltc->tag_ram);
+	if (ltc->func->dtor)
+		ltc->func->dtor(ltc);
 	mutex_destroy(&ltc->mutex);
 	return ltc;
 }

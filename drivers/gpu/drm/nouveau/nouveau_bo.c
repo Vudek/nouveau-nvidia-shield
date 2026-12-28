@@ -219,7 +219,7 @@ nouveau_bo_fixup_align(struct nouveau_bo *nvbo, int *align, u64 *size)
  * and nouveau_bo_l2_off() makes them volatile before they are exported or
  * mapped by the CPU.
  */
-static int nouveau_tegra_l2cache = 1;
+int nouveau_tegra_l2cache = 1;
 MODULE_PARM_DESC(tegra_l2cache, "Let the GPU's L2 cache GPU-private buffers on Tegra (default: 1, for new buffers)");
 module_param_named(tegra_l2cache, nouveau_tegra_l2cache, int, 0644);
 
@@ -247,6 +247,32 @@ nouveau_bo_l2_allowed(struct nouveau_cli *cli)
 	/* VM_BIND maps BOs itself, which nouveau_bo_l2_off() can't change */
 	return nouveau_tegra_l2cache && !nouveau_cli_uvmm(cli) &&
 	       cli->device.info.platform == NV_DEVICE_INFO_V0_SOC;
+}
+
+static bool
+nouveau_bo_comp_allowed(struct nouveau_cli *cli)
+{
+	struct nouveau_drm *drm = cli->drm;
+
+	if (cli->device.info.platform != NV_DEVICE_INFO_V0_SOC)
+		return true;
+
+	/* Compression happens in the L2 */
+	return nouveau_bo_l2_allowed(cli) &&
+	       cli->mmu.type[drm->ttm.type_ncoh[1]].type & NVIF_MEM_COMP;
+}
+
+/*
+ * The contents of a compressed BO can only be read with its tags. On Tegra
+ * these are lost when it's unmapped from the GPU, and nothing else can use them.
+ */
+static bool
+nouveau_bo_needs_tags(struct nouveau_bo *nvbo)
+{
+	struct nouveau_drm *drm = nouveau_bdev(nvbo->bo.bdev);
+
+	return nvbo->comp &&
+	       drm->client.device.info.platform == NV_DEVICE_INFO_V0_SOC;
 }
 
 struct nouveau_bo *
@@ -295,6 +321,10 @@ nouveau_bo_alloc(struct nouveau_cli *cli, u64 *size, int *align, u32 domain,
 		}
 
 		nvbo->comp = mmu->kind[nvbo->kind] != nvbo->kind;
+		if (nvbo->comp && !nouveau_bo_comp_allowed(cli)) {
+			nvbo->kind = mmu->kind[nvbo->kind];
+			nvbo->comp = 0;
+		}
 		nvbo->l2_ok = nvbo->kind && nouveau_bo_l2_allowed(cli);
 	} else if (cli->device.info.family >= NV_DEVICE_INFO_V0_TESLA) {
 		nvbo->kind = (tile_flags & 0x00007f00) >> 8;
@@ -723,6 +753,9 @@ nouveau_bo_l2_off(struct nouveau_bo *nvbo)
 	struct nouveau_mem *mem;
 	long lret;
 	int ret;
+
+	if (nouveau_bo_needs_tags(nvbo))
+		return -EOPNOTSUPP;
 
 	if (!READ_ONCE(nvbo->l2_ok))
 		return 0;
@@ -1933,12 +1966,20 @@ nouveau_bo_delete_mem_notify(struct ttm_buffer_object *bo)
 	nouveau_bo_move_ntfy(bo, NULL);
 }
 
+static bool
+nouveau_bo_eviction_valuable(struct ttm_buffer_object *bo,
+			     const struct ttm_place *place)
+{
+	return !nouveau_bo_needs_tags(nouveau_bo(bo)) &&
+	       ttm_bo_eviction_valuable(bo, place);
+}
+
 struct ttm_device_funcs nouveau_bo_driver = {
 	.ttm_tt_create = &nouveau_ttm_tt_create,
 	.ttm_tt_populate = &nouveau_ttm_tt_populate,
 	.ttm_tt_unpopulate = &nouveau_ttm_tt_unpopulate,
 	.ttm_tt_destroy = &nouveau_ttm_tt_destroy,
-	.eviction_valuable = ttm_bo_eviction_valuable,
+	.eviction_valuable = nouveau_bo_eviction_valuable,
 	.evict_flags = nouveau_bo_evict_flags,
 	.delete_mem_notify = nouveau_bo_delete_mem_notify,
 	.move = nouveau_bo_move,

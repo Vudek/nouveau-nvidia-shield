@@ -9,8 +9,10 @@ int nvkm_ltc_new_(const struct nvkm_ltc_func *, struct nvkm_device *, enum nvkm_
 		  struct nvkm_ltc **);
 
 struct nvkm_ltc_func {
+	void (*dtor)(struct nvkm_ltc *);
 	int  (*oneinit)(struct nvkm_ltc *);
 	void (*init)(struct nvkm_ltc *);
+	void (*fini)(struct nvkm_ltc *);
 	void (*intr)(struct nvkm_ltc *);
 
 	void (*cbc_clear)(struct nvkm_ltc *, u32 start, u32 limit);
@@ -36,6 +38,8 @@ void gf100_ltc_zbc_clear_depth(struct nvkm_ltc *, int, const u32);
 int gf100_ltc_invalidate(struct nvkm_ltc *);
 int gf100_ltc_flush(struct nvkm_ltc *);
 extern const struct nvkm_bitfield gf100_ltc_lts_intr_name[];
+
+void gk104_ltc_init(struct nvkm_ltc *);
 
 void gm107_ltc_intr(struct nvkm_ltc *);
 void gm107_ltc_intr_lts(struct nvkm_ltc *, int ltc, int lts);

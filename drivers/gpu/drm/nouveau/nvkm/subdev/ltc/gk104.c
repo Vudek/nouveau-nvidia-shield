@@ -23,7 +23,7 @@
  */
 #include "priv.h"
 
-static void
+void
 gk104_ltc_init(struct nvkm_ltc *ltc)
 {
 	struct nvkm_device *device = ltc->subdev.device;
