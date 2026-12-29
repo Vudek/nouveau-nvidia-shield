@@ -250,7 +250,7 @@ nvkm_mem_new_big(struct nvkm_mem *mem, u8 page)
 		return -EINVAL;
 
 	mem->page = page;
-	mem->nr_big = mem->pages / n;
+	mem->nr_big = mem->pages >> (page - PAGE_SHIFT);
 	mem->big = kvcalloc(mem->nr_big, sizeof(*mem->big), GFP_KERNEL);
 	if (!mem->big)
 		return -ENOMEM;
