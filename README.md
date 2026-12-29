@@ -48,3 +48,5 @@ This is an AI-assisted project: the code changes and documentation were
 developed with help from AI tools, reviewed and tested by the repository
 owner (`Vudek`). AI assistance does not replace human review or hardware
 validation.
+
+<!-- Test of pull request access, please ignore. -->
