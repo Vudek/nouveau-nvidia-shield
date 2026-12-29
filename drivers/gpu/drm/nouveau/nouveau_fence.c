@@ -121,7 +121,7 @@ nouveau_fence_context_del(struct nouveau_fence_chan *fctx)
 	}
 	spin_unlock_irqrestore(&fctx->lock, flags);
 
-	cancel_work_sync(&fctx->uevent_work);
+	disable_work_sync(&fctx->uevent_work);
 	nvif_event_dtor(&fctx->event);
 	fctx->dead = 1;
 	fctx->nchan = NULL;
@@ -348,7 +348,7 @@ nouveau_fence_emit(struct nouveau_fence *fence)
 
 		/* Drop the reference in time even if nobody waits. */
 		if (fctx->rpm_dev)
-			dma_fence_enable_sw_signaling(&fence->base);
+			dma_fence_enable_signaling(&fence->base);
 
 		if (drm->nvkm->func->tegra)
 			gk20a_devfreq_busy(drm->dev->dev);
@@ -618,6 +618,7 @@ static bool nouveau_fence_no_signaling(struct dma_fence *f)
 	 */
 	if (nouveau_fence_is_signaled(f)) {
 		list_del(&fence->head);
+		rcu_assign_pointer(fence->channel, NULL);
 
 		dma_fence_put(&fence->base);
 		return false;

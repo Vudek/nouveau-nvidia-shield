@@ -111,7 +111,7 @@ static vm_fault_t nouveau_ttm_fault(struct vm_fault *vmf)
 				      drm_vma_node_start(&bo->base.vma_node),
 				      TTM_BO_VM_NUM_PREFAULT);
 	nouveau_bo_del_io_reserve_lru(bo);
-	prot = vm_get_page_prot(vma->vm_flags);
+	prot = vma_get_page_prot(vma);
 	if (!(vmf->flags & FAULT_FLAG_WRITE)) {
 #ifdef CONFIG_ARM
 		prot = __pgprot_modify(prot, L_PTE_RDONLY, L_PTE_RDONLY);

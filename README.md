@@ -1,7 +1,7 @@
 # Nouveau driver for NVIDIA SHIELD Tablet (GK20A / Tegra124)
 
 This repository contains the `drivers/gpu/drm/nouveau` driver subtree and
-`include/uapi/drm/nouveau_drm.h` from Linux 7.2.0 with additional fixes and
+`include/uapi/drm/nouveau_drm.h` from Linux 7.3.11 with additional fixes and
 optimizations for the NVIDIA Tegra K1 (GK20A) GPU on the NVIDIA SHIELD Tablet
 (`wx_na_wf` / `tn8`).
 
@@ -15,18 +15,15 @@ applied to a mainline kernel checkout at the corresponding locations.
 - Fence, channel wait and event wakeup improvements.
 - GEM/VM validation and legacy pushbuffer submission fixes.
 - PMU, devfreq and clock fixes for the Tegra124 GK20A GPU.
-- Backported Linux 7.3.1 fixes for HDMI SCDC handling, autosuspend teardown,
-  RCU-free scheduling, BO pin error handling, pstate/reclock validation and
-  UVMM UAF.
 - UAPI additions used by the accompanying userspace driver changes.
 
 ## Integration
 
-The tree is intended to be overlaid onto a Linux 7.2.0 source tree, for
+The tree is intended to be overlaid onto a Linux 7.3.11 source tree, for
 example:
 
 ```sh
-cp -a drivers include /path/to/linux-7.2/
+cp -a drivers include /path/to/linux-7.3/
 ```
 
 Build the kernel module through the normal Linux kernel build for the
